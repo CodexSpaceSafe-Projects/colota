@@ -15,6 +15,7 @@ import com.Colota.export.AutoExportScheduler
 import com.Colota.service.BatteryRecoveryScheduler
 import com.Colota.service.LocationForegroundService
 import com.Colota.service.NotificationHelper
+import com.Colota.service.TrackingWatchdogScheduler
 import com.Colota.util.AppLogger
 import com.Colota.util.DeviceInfoHelper
 import kotlinx.coroutines.*
@@ -83,6 +84,7 @@ class LocationBootReceiver : BroadcastReceiver() {
             // Wait for database to be ready
             if (!waitForDatabaseReady(dbHelper)) {
                 AppLogger.e(TAG, "Database not ready after $MAX_DB_RETRIES attempts")
+                TrackingWatchdogScheduler.scheduleRecovery(context)
                 return
             }
 
@@ -125,15 +127,16 @@ class LocationBootReceiver : BroadcastReceiver() {
                 return
             }
             
-            if (LocationForegroundService.isRunning) {
+            if (LocationForegroundService.isStarted) {
                 AppLogger.d(TAG, "Trigger received ($action) but the service is already running - not restarting")
                 return
             }
 
             AppLogger.d(TAG, "Trigger received ($action). Restarting service...")
 
+            TrackingWatchdogScheduler.scheduleRecovery(context)
             val reason = if (action == Intent.ACTION_MY_PACKAGE_REPLACED) "App updated" else "Device rebooted"
-            LocationForegroundService.startTracking(context, dbHelper, reason)
+            LocationForegroundService.resumeTracking(context, reason)
 
             AppLogger.d(TAG, "Service start requested successfully")
             

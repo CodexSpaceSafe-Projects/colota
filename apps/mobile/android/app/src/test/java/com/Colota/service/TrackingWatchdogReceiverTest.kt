@@ -77,6 +77,7 @@ class TrackingWatchdogReceiverTest {
         val started = shadowOf(app).nextStartedService
         assertNotNull("A dead service must be restarted", started)
         assertEquals(LocationForegroundService::class.java.name, started.component?.className)
+        assertEquals(LocationForegroundService.ACTION_RESUME_TRACKING, started.action)
         assertEquals(1, shadowOf(alarmManager).scheduledAlarms.size)
     }
 
@@ -143,7 +144,7 @@ class TrackingWatchdogReceiverTest {
             every { LocationForegroundService.isRunning } returns false
             every { LocationForegroundService.isStarted } returns false
             every {
-                LocationForegroundService.startTracking(any(), any(), any())
+                LocationForegroundService.resumeTracking(any(), any())
             } throws IllegalStateException("FGS start not allowed from background")
 
             fire()
@@ -170,7 +171,7 @@ class TrackingWatchdogReceiverTest {
             every { LocationForegroundService.isRunning } returns false
             every { LocationForegroundService.isStarted } returns false
             every {
-                LocationForegroundService.startTracking(any(), any(), any())
+                LocationForegroundService.resumeTracking(any(), any())
             } throws IllegalStateException("FGS start not allowed from background")
 
             fire()
@@ -192,6 +193,21 @@ class TrackingWatchdogReceiverTest {
 
         assertNull("Restarting without permission would fail every tick", shadowOf(app).nextStartedService)
         assertTrue(shadowOf(alarmManager).scheduledAlarms.isEmpty())
+    }
+
+    @Test
+    fun `a transient database failure leaves another check queued`() {
+        mockkObject(DatabaseHelper.Companion)
+        try {
+            every { DatabaseHelper.getInstance(app) } throws IllegalStateException("Database unavailable")
+
+            fire()
+
+            assertNull(shadowOf(app).nextStartedService)
+            assertEquals(1, shadowOf(alarmManager).scheduledAlarms.size)
+        } finally {
+            unmockkObject(DatabaseHelper.Companion)
+        }
     }
 
     @Test

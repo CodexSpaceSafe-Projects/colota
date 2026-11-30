@@ -20,7 +20,7 @@ import com.Colota.util.AppLogger
 /**
  * Periodic check that the service the user asked for is actually alive.
  *
- * A killed service leaves no in-process guard behind, so this runs out of process. The alarm
+ * The system delivers this alarm even when the app process has died. The alarm
  * grants the power allowlist but not the foreground-service background-start exemption, so the
  * direct restart only succeeds when the app is exempt from battery optimisation. Otherwise the
  * user gets a notification that recovers tracking when they tap it.
@@ -51,13 +51,15 @@ class TrackingWatchdogReceiver : BroadcastReceiver() {
                 return
             }
 
+            // Keep the next check queued even if starting or notifying fails.
+            TrackingWatchdogScheduler.schedule(context)
             if (LocationForegroundService.isRunning) {
                 AppLogger.w(TAG, "Service was created but never started - starting it")
             } else {
                 AppLogger.w(TAG, "Tracking wanted but the service is not running - restarting")
             }
             try {
-                LocationForegroundService.startTracking(context, dbHelper, "Restarted by watchdog")
+                LocationForegroundService.resumeTracking(context, "Restarted by watchdog")
             } catch (e: Exception) {
                 AppLogger.e(TAG, "Watchdog restart failed (${e.javaClass.simpleName})", e)
                 // Tracking can run with notifications denied, so the tap-to-resume fallback
@@ -68,10 +70,10 @@ class TrackingWatchdogReceiver : BroadcastReceiver() {
                     AppLogger.w(TAG, "Cannot prompt to resume either - notifications are denied")
                 }
             }
-            TrackingWatchdogScheduler.schedule(context)
         } catch (e: Exception) {
             // A tick can land mid-restore, when the database is deliberately gated.
             AppLogger.e(TAG, "Watchdog tick failed", e)
+            TrackingWatchdogScheduler.schedule(context)
         }
     }
 

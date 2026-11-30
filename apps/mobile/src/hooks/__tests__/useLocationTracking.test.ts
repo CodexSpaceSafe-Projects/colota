@@ -175,7 +175,7 @@ describe("useLocationTracking", () => {
       })
 
       expect(mockStop).not.toHaveBeenCalled()
-      expect(mockStart).toHaveBeenCalledWith(expect.objectContaining({ interval: 30 }))
+      expect(mockStart).toHaveBeenCalledWith(expect.objectContaining({ interval: 30 }), true)
       expect(result.current.tracking).toBe(true)
     })
 
@@ -270,7 +270,7 @@ describe("useLocationTracking", () => {
         await result.current.reconnect(stored)
       })
 
-      expect(mockStart).toHaveBeenCalledWith(expect.objectContaining({ interval: 42 }))
+      expect(mockStart).toHaveBeenCalledWith(expect.objectContaining({ interval: 42 }), true)
     })
   })
 
@@ -417,7 +417,7 @@ describe("useLocationTracking", () => {
       })
 
       expect(mockStart).toHaveBeenCalledTimes(1)
-      expect(mockStart).toHaveBeenCalledWith(expect.objectContaining({ endpoint: "https://example.test/loc" }))
+      expect(mockStart).toHaveBeenCalledWith(expect.objectContaining({ endpoint: "https://example.test/loc" }), true)
     })
 
     it("leaves a live service alone", async () => {

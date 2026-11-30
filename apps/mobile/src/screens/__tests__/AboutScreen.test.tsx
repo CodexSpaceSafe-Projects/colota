@@ -6,12 +6,16 @@ jest.mock("../../hooks/useTheme", () => ({
   useTheme: () => ({ colors: require("@colota/shared").lightColors })
 }))
 
-// getBuildConfig only. Any device read from this screen must fail this suite: the phone belongs to
-// Android's own About phone and to the log header, not here.
-let mockBuildConfig: { VERSION_NAME: string; VERSION_CODE: number; FLAVOR: string } | null
+let mockBuildConfig: {
+  VERSION_NAME: string
+  VERSION_CODE: number
+  FLAVOR: string
+  GITHUB_RELEASE_UPDATES?: boolean
+} | null
+const mockInstallAppUpdate = jest.fn()
 jest.mock("../../services/NativeLocationService", () => ({
   __esModule: true,
-  default: { getBuildConfig: () => mockBuildConfig }
+  default: { getBuildConfig: () => mockBuildConfig, installAppUpdate: () => mockInstallAppUpdate() }
 }))
 
 const mockShowAlert = jest.fn()
@@ -63,6 +67,29 @@ describe("AboutScreen", () => {
 
     expect(api.getByText("Colota")).toBeTruthy()
     expect(api.getByText("Version 1.3.0 (10) · FOSS")).toBeTruthy()
+    expect(api.queryByTestId("update-app")).toBeNull()
+  })
+
+  it("checks for and installs the GitHub update from a release build", async () => {
+    mockBuildConfig = { ...mockBuildConfig!, GITHUB_RELEASE_UPDATES: true }
+    mockInstallAppUpdate.mockResolvedValueOnce(true)
+    const api = renderScreen()
+
+    fireEvent.press(api.getByTestId("update-app"))
+
+    expect(await api.findByText("Update app")).toBeTruthy()
+    expect(mockInstallAppUpdate).toHaveBeenCalledTimes(1)
+    expect(mockShowAlert).not.toHaveBeenCalled()
+  })
+
+  it("reports when the installed GitHub release is current", async () => {
+    mockBuildConfig = { ...mockBuildConfig!, GITHUB_RELEASE_UPDATES: true }
+    mockInstallAppUpdate.mockResolvedValueOnce(false)
+    const api = renderScreen()
+
+    fireEvent.press(api.getByTestId("update-app"))
+
+    await waitFor(() => expect(mockShowAlert).toHaveBeenCalledWith("Update app", "No update is available."))
   })
 
   // Play requires the privacy policy link inside the app, so it cannot depend on a bridge module.

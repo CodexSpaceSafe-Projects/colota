@@ -60,11 +60,13 @@ class NativeLocationService {
   /**
    * Starts the Android foreground location service
    * @param settings Configuration for GPS polling and data transmission
+   * @param resumeOnly Whether the persisted tracking request must still be enabled
    */
-  static async start(settings: Settings): Promise<void> {
+  static async start(settings: Settings, resumeOnly = false): Promise<void> {
     this.ensureModule()
 
     const config = {
+      resumeOnly,
       interval: settings.interval * 1000, // s → ms
       minUpdateDistance: settings.distance,
       endpoint: settings.endpoint,
@@ -747,6 +749,7 @@ class NativeLocationService {
     VERSION_NAME: string
     VERSION_CODE: number
     FLAVOR: string
+    GITHUB_RELEASE_UPDATES: boolean
     APP_LANGUAGE: string
   } | null {
     if (!BuildConfigModule) {
@@ -754,6 +757,11 @@ class NativeLocationService {
       return null
     }
     return BuildConfigModule
+  }
+
+  static async installAppUpdate(): Promise<boolean> {
+    if (!BuildConfigModule?.GITHUB_RELEASE_UPDATES) throw new Error("GitHub updates are unavailable in this build")
+    return BuildConfigModule.installAppUpdate()
   }
 
   /** `picked` is "" while the app follows the system; `effective` is the language it runs in. Null when unreadable. */

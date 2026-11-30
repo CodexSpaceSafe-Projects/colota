@@ -13,6 +13,7 @@ import com.Colota.data.DatabaseHelper
 import com.Colota.service.BatteryRecoveryScheduler
 import com.Colota.service.LocationForegroundService
 import com.Colota.service.NotificationHelper
+import com.Colota.service.TrackingWatchdogScheduler
 import com.Colota.util.AppLogger
 import com.Colota.util.DeviceInfoHelper
 import io.mockk.*
@@ -55,6 +56,8 @@ class LocationBootReceiverTest {
         // Charger-recovery branch deps; inert for the enabled/disabled paths.
         mockkObject(BatteryRecoveryScheduler)
         every { BatteryRecoveryScheduler.schedule(any()) } just Runs
+        mockkObject(TrackingWatchdogScheduler)
+        every { TrackingWatchdogScheduler.scheduleRecovery(any()) } just Runs
         mockkConstructor(DeviceInfoHelper::class)
         mockkConstructor(NotificationHelper::class)
         every { anyConstructed<NotificationHelper>().createChannel() } just Runs
@@ -145,6 +148,7 @@ class LocationBootReceiverTest {
 
         verify(exactly = 0) { mockContext.startService(any()) }
         verify(exactly = 0) { mockContext.startForegroundService(any()) }
+        verify(exactly = 0) { TrackingWatchdogScheduler.scheduleRecovery(any()) }
     }
 
     @Test
@@ -159,53 +163,48 @@ class LocationBootReceiverTest {
     @Test
     fun `handleBootCompleted passes 'App updated' reason on app update`() = runTest {
         mockkObject(LocationForegroundService.Companion)
-        every { LocationForegroundService.startTracking(any(), any(), any()) } just Runs
+        every { LocationForegroundService.resumeTracking(any(), any()) } just Runs
         mockDbReadyAndEnabled()
 
         callHandleBootCompleted(mockContext, Intent.ACTION_MY_PACKAGE_REPLACED)
 
-        verify { LocationForegroundService.startTracking(any(), any(), "App updated") }
+        verify { LocationForegroundService.resumeTracking(any(), "App updated") }
     }
 
     @Test
     fun `handleBootCompleted passes 'Device rebooted' reason on boot`() = runTest {
         mockkObject(LocationForegroundService.Companion)
-        every { LocationForegroundService.startTracking(any(), any(), any()) } just Runs
+        every { LocationForegroundService.resumeTracking(any(), any()) } just Runs
         mockDbReadyAndEnabled()
 
         callHandleBootCompleted(mockContext, Intent.ACTION_BOOT_COMPLETED)
 
-        verify { LocationForegroundService.startTracking(any(), any(), "Device rebooted") }
+        verify { LocationForegroundService.resumeTracking(any(), "Device rebooted") }
     }
 
     @Test
-    fun `handleBootCompleted does not restart a service that is already running`() = runTest {
+    fun `handleBootCompleted does not restart a service that is already started`() = runTest {
         mockkObject(LocationForegroundService.Companion)
-        every { LocationForegroundService.isRunning } returns true
-        every { LocationForegroundService.startTracking(any(), any(), any()) } just Runs
+        every { LocationForegroundService.isStarted } returns true
+        every { LocationForegroundService.resumeTracking(any(), any()) } just Runs
         mockDbReadyAndEnabled()
 
         callHandleBootCompleted(mockContext, Intent.ACTION_BOOT_COMPLETED)
 
-        verify(exactly = 0) { LocationForegroundService.startTracking(any(), any(), any()) }
+        verify(exactly = 0) { LocationForegroundService.resumeTracking(any(), any()) }
     }
 
     @Test
-    fun `handleBootCompleted loads config from database`() = runTest {
-        mockDbReadyAndEnabled()
-
-        callHandleBootCompleted(mockContext, Intent.ACTION_BOOT_COMPLETED)
-
-        verify { mockDbHelper.getAllSettings() }
-    }
-
-    @Test
-    fun `handleBootCompleted handles SecurityException gracefully`() = runTest {
+    fun `handleBootCompleted leaves a recovery check queued when Android denies startup`() = runTest {
         mockDbReadyAndEnabled()
         every { mockContext.startForegroundService(any()) } throws SecurityException("Permission denied")
 
-        // Should not throw
         callHandleBootCompleted(mockContext, Intent.ACTION_BOOT_COMPLETED)
+
+        verifyOrder {
+            TrackingWatchdogScheduler.scheduleRecovery(mockContext)
+            mockContext.startForegroundService(any())
+        }
     }
 
     @Test

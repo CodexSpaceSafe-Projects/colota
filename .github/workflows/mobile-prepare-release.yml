@@ -27,7 +27,7 @@ jobs:
 
   update_release_draft:
     name: Update release draft
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.repository == 'dietrichmax/colota'
     runs-on: ubuntu-latest
     permissions:
       contents: write

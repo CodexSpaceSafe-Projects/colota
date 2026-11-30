@@ -336,12 +336,12 @@ class LocationServiceModule(reactContext: ReactApplicationContext) :
         val serviceConfig = ServiceConfig.fromReadableMap(config, dbHelper)
         val serviceIntent = Intent(reactApplicationContext, LocationForegroundService::class.java)
         serviceConfig.toIntent(serviceIntent)
+        if (config.hasKey("resumeOnly") && config.getBoolean("resumeOnly")) {
+            serviceIntent.action = LocationForegroundService.ACTION_RESUME_TRACKING
+        }
 
         try {
             reactApplicationContext.startForegroundService(serviceIntent)
-            moduleScope.launch(Dispatchers.IO) {
-                dbHelper.saveSetting(SettingsKeys.TRACKING_ENABLED, "true")
-            }
             promise.resolve(null)
         } catch (e: Exception) {
             AppLogger.e(TAG, "Failed to start service", e)

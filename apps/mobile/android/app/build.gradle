@@ -63,6 +63,7 @@ def enableProguardInReleaseBuilds = true
 
 // Use project.findProperty to safely check for the variable
 def isHermesEnabled = project.findProperty('hermesEnabled') == 'true'
+def githubReleaseUpdates = project.findProperty('githubReleaseUpdates') == 'true'
 
 /**
  * The preferred build flavor of JavaScriptCore (JSC)
@@ -96,6 +97,7 @@ android {
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 55
         versionName "1.22.0"
+        buildConfigField "boolean", "GITHUB_RELEASE_UPDATES", githubReleaseUpdates.toString()
 
         // Strip Build IDs for reproducible builds (IzzyOnDroid/F-Droid)
         externalNativeBuild {
@@ -151,6 +153,10 @@ android {
 
     flavorDimensions "distribution"
 
+    if (githubReleaseUpdates) {
+        sourceSets.release.manifest.srcFile 'src/githubRelease/AndroidManifest.xml'
+    }
+
     productFlavors {
         gms {
             dimension "distribution"
@@ -174,7 +180,7 @@ android {
             // Disable ABI splits for bundle tasks (AABs handle this natively)
             // Keep this form: the F-Droid recipe turns splits off with sed 's/enable !gradle.*/enable false/'
             enable !gradle.startParameter.taskNames.any { it.toLowerCase().contains("bundle") }
-            universalApk = false
+            universalApk = githubReleaseUpdates
             include "arm64-v8a", "armeabi-v7a", "x86_64", "x86"
         }
     }

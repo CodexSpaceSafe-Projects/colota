@@ -213,7 +213,7 @@ export function useLocationTracking(settings: Settings, settingsHydrated: boolea
     }
 
     logger.debug("[useLocationTracking] Restarting service")
-    await NativeLocationService.start(newSettings ?? settingsRef.current)
+    await NativeLocationService.start(newSettings ?? settingsRef.current, true)
     return true
   }, [])
 
@@ -247,7 +247,7 @@ export function useLocationTracking(settings: Settings, settingsHydrated: boolea
       }
 
       logger.warn("[useLocationTracking] Tracking is on but the service is not running - restarting")
-      await NativeLocationService.start(startSettings)
+      await NativeLocationService.start(startSettings, true)
     } catch (error) {
       logger.error("[useLocationTracking] Restart of a dead service failed:", error)
     } finally {

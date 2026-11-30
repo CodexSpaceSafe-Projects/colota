@@ -30,6 +30,8 @@ object TrackingWatchdogScheduler {
 
     fun schedule(context: Context) = alarm.schedule(context, INTERVAL_MS)
 
+    fun scheduleRecovery(context: Context) = alarm.schedule(context, 60_000L)
+
     fun scheduleLocationOffRetry(context: Context) = alarm.schedule(context, LOCATION_OFF_RETRY_MS)
 
     fun cancel(context: Context) = alarm.cancel(context)

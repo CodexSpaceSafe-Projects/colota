@@ -3,12 +3,16 @@
  * Licensed under the GNU AGPLv3. See LICENSE in the project root for details.
  */
 
- package com.Colota.bridge
+package com.Colota.bridge
 
+import android.content.Intent
 import android.os.Build
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.app.LocaleManagerCompat
+import androidx.core.content.FileProvider
 import androidx.core.os.LocaleListCompat
+import com.Colota.update.GithubAppUpdater
+import com.facebook.react.common.LifecycleState
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
@@ -17,10 +21,20 @@ import com.Colota.util.AppLanguage
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.UiThreadUtil
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 class BuildConfigModule(reactContext: ReactApplicationContext) :
     ReactContextBaseJavaModule(reactContext) {
+
+    private val updateScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val updateLock = Mutex()
+    private val canUpdate = BuildConfig.GITHUB_RELEASE_UPDATES && !BuildConfig.DEBUG
 
     override fun getName(): String = "BuildConfigModule"
 
@@ -29,8 +43,47 @@ class BuildConfigModule(reactContext: ReactApplicationContext) :
             "VERSION_NAME" to BuildConfig.VERSION_NAME,
             "VERSION_CODE" to BuildConfig.VERSION_CODE,
             "FLAVOR" to BuildConfig.FLAVOR,
+            "GITHUB_RELEASE_UPDATES" to canUpdate,
             "APP_LANGUAGE" to Locale.getDefault().toLanguageTag()
         )
+    }
+
+    @ReactMethod
+    fun installAppUpdate(promise: Promise) {
+        if (!canUpdate) {
+            promise.reject("E_APP_UPDATE", "GitHub updates are unavailable in this build")
+            return
+        }
+        updateScope.launchForPromise(promise, "AppUpdate", "E_APP_UPDATE", "Could not install app update") {
+            check(updateLock.tryLock()) { "An app update is already being downloaded" }
+            try {
+                val context = reactApplicationContext
+                val apk = GithubAppUpdater(context).downloadLatest() ?: return@launchForPromise false
+                try {
+                    withContext(Dispatchers.Main) {
+                        check(context.lifecycleState == LifecycleState.RESUMED) { "Open Colota to install the update" }
+                        val activity = context.currentActivity ?: error("Colota has no active window")
+                        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apk)
+                        val intent = Intent(Intent.ACTION_VIEW).apply {
+                            setDataAndType(uri, "application/vnd.android.package-archive")
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        activity.startActivity(intent)
+                    }
+                } catch (e: Exception) {
+                    apk.delete()
+                    throw e
+                }
+                true
+            } finally {
+                updateLock.unlock()
+            }
+        }
+    }
+
+    override fun invalidate() {
+        updateScope.cancel()
+        super.invalidate()
     }
 
     /** The picked language ("" while the app follows the system) and the language it runs in now. */

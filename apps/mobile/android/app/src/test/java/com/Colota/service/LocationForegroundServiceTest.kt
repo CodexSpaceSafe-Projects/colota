@@ -122,6 +122,7 @@ class LocationForegroundServiceTest {
         mockkObject(GeofenceHeartbeatScheduler)
         mockkObject(TrackingWatchdogScheduler)
         every { TrackingWatchdogScheduler.schedule(any()) } just Runs
+        every { TrackingWatchdogScheduler.scheduleRecovery(any()) } just Runs
         every { TrackingWatchdogScheduler.scheduleLocationOffRetry(any()) } just Runs
         every { TrackingWatchdogScheduler.cancel(any()) } just Runs
         every { GeofenceHeartbeatScheduler.schedule(any(), any()) } just Runs
@@ -137,6 +138,7 @@ class LocationForegroundServiceTest {
         @Suppress("DEPRECATION")
         every { service.stopForeground(any<Boolean>()) } returns Unit
         every { service.stopSelf() } returns Unit
+        every { service.stopSelfResult(any()) } returns true
         injectDependencies()
     }
 
@@ -4248,12 +4250,40 @@ class LocationForegroundServiceTest {
     @Test
     fun `onDestroy clears the started flag`() = runServiceTest {
         makeCold()
+        every { dbHelper.getSetting(SettingsKeys.TRACKING_ENABLED, "false") } returns "false"
         service.onStartCommand(intentFor(null), 0, 1)
         advanceUntilIdle()
 
         invokeOnDestroy()
 
         assertFalse(LocationForegroundService.isStarted)
+        verify(exactly = 0) { TrackingWatchdogScheduler.scheduleRecovery(any()) }
+    }
+
+    @Test
+    fun `onDestroy requests early recovery only when tracking is still enabled`() = runServiceTest {
+        makeCold()
+        every { dbHelper.getSetting(SettingsKeys.TRACKING_ENABLED, "false") } returns "true"
+        service.onStartCommand(intentFor(null), 0, 1)
+        advanceUntilIdle()
+
+        invokeOnDestroy()
+
+        verify { TrackingWatchdogScheduler.scheduleRecovery(service) }
+    }
+
+    @Test
+    fun `a queued recovery cannot turn tracking back on after a user stop`() = runServiceTest {
+        makeCold()
+        trackingOff()
+
+        val result = service.onStartCommand(intentFor(LocationForegroundService.ACTION_RESUME_TRACKING), 0, 1)
+
+        assertEquals(android.app.Service.START_NOT_STICKY, result)
+        assertFalse(LocationForegroundService.isStarted)
+        verify { service.stopSelfResult(1) }
+        verify(exactly = 0) { dbHelper.saveSetting(SettingsKeys.TRACKING_ENABLED, "true") }
+        verify(exactly = 0) { service["handleStart"]() }
     }
 
     @Test
@@ -4290,7 +4320,7 @@ class LocationForegroundServiceTest {
 
         verify { service["handleStart"]() }
         verify(exactly = 0) { service["handleZoneRecheckAction"]() }
-        verify { dbHelper.saveSetting(SettingsKeys.TRACKING_ENABLED, "true") }
+        verify(exactly = 0) { dbHelper.saveSetting(SettingsKeys.TRACKING_ENABLED, "true") }
     }
 
     @Test
@@ -4380,8 +4410,10 @@ class LocationForegroundServiceTest {
 
         assertEquals(android.app.Service.START_NOT_STICKY, result)
         verify { androidNotificationManager.notify(NotificationHelper.STOPPED_NOTIFICATION_ID, stopped) }
-        verify { TrackingWatchdogScheduler.scheduleLocationOffRetry(any()) }
-        verify(exactly = 0) { TrackingWatchdogScheduler.schedule(any()) }
+        verifyOrder {
+            TrackingWatchdogScheduler.schedule(any())
+            TrackingWatchdogScheduler.scheduleLocationOffRetry(any())
+        }
         verify { service.stopSelf() }
     }
 

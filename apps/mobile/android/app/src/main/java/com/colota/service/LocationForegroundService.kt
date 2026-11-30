@@ -204,6 +204,8 @@ class LocationForegroundService : Service() {
         const val ACTION_RECHECK_ZONE = "com.Colota.RECHECK_PAUSE_ZONE"
         const val ACTION_REFRESH_NOTIFICATION = "com.Colota.REFRESH_NOTIFICATION"
         const val ACTION_RECHECK_PROFILES = "com.Colota.RECHECK_PROFILES"
+        const val ACTION_RESUME_TRACKING = "com.Colota.ACTION_RESUME_TRACKING"
+        private const val EXTRA_RESUME_REASON = "resume_reason"
         /** Internal stop request from triggers (broadcast receiver, shortcut activity). */
         const val ACTION_STOP_REQUEST = "com.Colota.ACTION_STOP_REQUEST"
         const val EXTRA_STOP_REASON = "stop_reason"
@@ -226,7 +228,7 @@ class LocationForegroundService : Service() {
         )
 
         /**
-         * Start path for triggers the JS bridge didn't initiate (boot, charger recovery,
+         * Start path for triggers the JS bridge didn't initiate (charger recovery,
          * automation): starts the service and fires onTrackingStarted so a foreground UI
          * re-attaches its listener. The JS bridge start skips this - JS already knows.
          * Callers handle exceptions; a background FGS start can throw on Android 12+.
@@ -237,6 +239,15 @@ class LocationForegroundService : Service() {
             ServiceConfig.fromDatabase(dbHelper).toIntent(intent)
             context.startForegroundService(intent)
             LocationServiceModule.sendTrackingStartedEvent(startedReason)
+        }
+
+        /** A recovery request may arrive after the user has turned tracking off. */
+        fun resumeTracking(context: Context, reason: String) {
+            val intent = Intent(context, LocationForegroundService::class.java).apply {
+                action = ACTION_RESUME_TRACKING
+                putExtra(EXTRA_RESUME_REASON, reason)
+            }
+            context.startForegroundService(intent)
         }
     }
 
@@ -319,12 +330,16 @@ class LocationForegroundService : Service() {
             requestedAction != ACTION_STOP_REQUEST
         val action = if (promoted) null else requestedAction
         val isLightweight = action in LIGHTWEIGHT_ACTIONS
+        val explicitStart = !isLightweight && !promoted && intent != null && action != ACTION_RESUME_TRACKING
 
         AppLogger.d(
             TAG,
             "onStartCommand: action=${requestedAction ?: "START"}, lightweight=$isLightweight" +
                 if (promoted) " (promoted to full start)" else ""
         )
+
+        if (explicitStart) dbHelper.saveSetting(SettingsKeys.TRACKING_ENABLED, "true")
+        if (!isLightweight && (shouldBeTracking || explicitStart)) TrackingWatchdogScheduler.schedule(this)
 
         // Skip config reload for lightweight actions, but if the service was
         // killed and restarted by one, load from DB so SyncManager has an endpoint.
@@ -335,8 +350,7 @@ class LocationForegroundService : Service() {
         }
 
         // Restore pause zone state so a restart without a cached location fix doesn't incorrectly resume tracking.
-        // An explicit start is trusted over the flag, which the bridge writes after starting us.
-        if (!insidePauseZone && (shouldBeTracking || !isLightweight)) {
+        if (!insidePauseZone && (shouldBeTracking || explicitStart)) {
             val savedZone = savedSettings[SettingsKeys.PAUSE_ZONE_NAME]
             if (!savedZone.isNullOrBlank()) {
                 insidePauseZone = true
@@ -383,21 +397,21 @@ class LocationForegroundService : Service() {
         } catch (e: Exception) {
             val locationOff = e is SecurityException && !deviceInfoHelper.isLocationEnabled()
             AppLogger.e(TAG, "Cannot start foreground service (${if (locationOff) "location services are off" else deniedStartCause(e)})", e)
-            // The user's intent survives a denied start; the watchdog retries it out of process.
-            // An explicit start is intent too, even before the bridge's async flag write lands.
-            if (shouldBeTracking || !isLightweight) {
-                if (locationOff) {
-                    // Nothing wakes a dead app when Location comes back on, so the user is told and the retry is short.
-                    TrackingWatchdogScheduler.scheduleLocationOffRetry(this)
-                    notificationManager.notify(
-                        NotificationHelper.STOPPED_NOTIFICATION_ID,
-                        notificationHelper.buildStoppedNotification(NotificationHelper.StopReason.LOCATION_OFF, unexpected = true)
-                    )
-                } else {
-                    TrackingWatchdogScheduler.schedule(this)
-                }
+            if (locationOff && (shouldBeTracking || explicitStart)) {
+                // Nothing wakes a dead app when Location comes back on.
+                TrackingWatchdogScheduler.scheduleLocationOffRetry(this)
+                notificationManager.notify(
+                    NotificationHelper.STOPPED_NOTIFICATION_ID,
+                    notificationHelper.buildStoppedNotification(NotificationHelper.StopReason.LOCATION_OFF, unexpected = true)
+                )
             }
             stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (action == ACTION_RESUME_TRACKING && !shouldBeTracking) {
+            AppLogger.d(TAG, "Ignoring recovery because tracking is off")
+            stopSelfResult(startId)
             return START_NOT_STICKY
         }
 
@@ -413,14 +427,15 @@ class LocationForegroundService : Service() {
 
         if (!isLightweight) {
             startTrackingHeartbeatLogger()
-            dbHelper.saveSetting(SettingsKeys.TRACKING_ENABLED, "true")
             dbHelper.saveSetting(SettingsKeys.STOPPED_BY_BATTERY, "false")
             BatteryRecoveryScheduler.cancel(this)
-            TrackingWatchdogScheduler.schedule(this)
             batteryMonitor.start()
         }
 
         isStarted = true
+        if (action == ACTION_RESUME_TRACKING) {
+            intent?.getStringExtra(EXTRA_RESUME_REASON)?.let(LocationServiceModule::sendTrackingStartedEvent)
+        }
 
         when (action) {
             ACTION_REFRESH_NOTIFICATION -> handleRefreshNotification()
@@ -492,6 +507,7 @@ class LocationForegroundService : Service() {
 
     override fun onDestroy() {
         AppLogger.d(TAG, "Service destroyed")
+        val wasStarted = isStarted
 
         // Isolated per step: a skipped stopLocationUpdates leaves this instance receiving fixes
         // the cancelled scope below can no longer save.
@@ -520,6 +536,7 @@ class LocationForegroundService : Service() {
         notificationManager.cancel(NotificationHelper.NOTIFICATION_ID)
         isStarted = false
         isRunning = false
+        if (wasStarted) scheduleRecoveryIfEnabled()
         super.onDestroy()
     }
 
@@ -538,7 +555,18 @@ class LocationForegroundService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         AppLogger.d(TAG, "Task removed (started=$isStarted)")
+        if (!isStarted) scheduleRecoveryIfEnabled()
         super.onTaskRemoved(rootIntent)
+    }
+
+    private fun scheduleRecoveryIfEnabled() {
+        try {
+            if (dbHelper.getSetting(SettingsKeys.TRACKING_ENABLED, "false") == "true") {
+                TrackingWatchdogScheduler.scheduleRecovery(this)
+            }
+        } catch (e: Exception) {
+            AppLogger.w(TAG, "Could not schedule early tracking recovery: ${e.message}")
+        }
     }
 
     private fun setupLocationUpdates(skipEntryDelay: Boolean = false) {

@@ -3,9 +3,9 @@
  * Licensed under the GNU AGPLv3. See LICENSE in the project root for details.
  */
 
-import React, { useCallback } from "react"
+import React, { useCallback, useState } from "react"
 import { Image, Linking, ScrollView, StyleSheet, Text, View } from "react-native"
-import { Code, ExternalLink, FileText, ScrollText } from "lucide-react-native"
+import { Code, Download, ExternalLink, FileText, ScrollText } from "lucide-react-native"
 import { radius } from "@colota/shared"
 import { Card, Container, Divider, ListItem, SectionTitle } from "../components"
 import { useTheme } from "../hooks/useTheme"
@@ -24,6 +24,21 @@ export function AboutScreen({}: ScreenProps) {
   const { colors } = useTheme()
   const { t } = useTranslation()
   const build = NativeLocationService.getBuildConfig()
+  const [updating, setUpdating] = useState(false)
+
+  const updateApp = useCallback(async () => {
+    setUpdating(true)
+    try {
+      if (!(await NativeLocationService.installAppUpdate())) {
+        showAlert(translate("about.update"), translate("about.noUpdate"))
+      }
+    } catch (error) {
+      logger.error("[AboutScreen] App update failed:", error)
+      showAlert(translate("common.error"), translate("about.updateFailed"), "error")
+    } finally {
+      setUpdating(false)
+    }
+  }, [])
 
   const openURL = useCallback((url: string) => {
     Linking.openURL(url).catch((err) => {
@@ -44,6 +59,20 @@ export function AboutScreen({}: ScreenProps) {
             Version {buildLine(build)}
           </Text>
         </View>
+
+        {build?.GITHUB_RELEASE_UPDATES && (
+          <View style={styles.section}>
+            <Card rows>
+              <ListItem
+                testID="update-app"
+                icon={Download}
+                label={t(updating ? "about.updating" : "about.update")}
+                onPress={updateApp}
+                disabled={updating}
+              />
+            </Card>
+          </View>
+        )}
 
         <View style={styles.section}>
           <SectionTitle>{t("about.legal")}</SectionTitle>

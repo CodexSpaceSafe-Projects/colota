@@ -1,199 +1,196 @@
-name: Build Tagged Release
+name: Publish Android Release
 
 on:
   push:
-    tags:
-      - 'v*.*.*'
+    branches: [main]
+    tags: ['v*.*.*']
+    paths:
+      - 'apps/mobile/android/app/build.gradle'
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the signed APKs to GitHub Releases
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: tagged-release
-  cancel-in-progress: true
+  group: android-stable-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  test:
-    name: Lint & Test
+  version:
+    name: Validate release version
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      code: ${{ steps.version.outputs.code }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Setup build environment
-        uses: ./.github/actions/setup-build
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS_SHA: ${{ github.event.before }}
+          PUBLISH_RELEASE: ${{ inputs.publish }}
+        run: node .github/scripts/android-release-version.mjs
+      - name: Check organization signing configuration
+        if: steps.version.outputs.tag != ''
+        env:
+          HAS_KEYSTORE: ${{ secrets.KEYSTORE_BASE64 != '' }}
+          HAS_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD != '' }}
+          HAS_KEY_ALIAS: ${{ secrets.KEY_ALIAS != '' }}
+          HAS_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD != '' }}
+          EXPECTED_CERT: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
+        run: |
+          for secret in KEYSTORE STORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            available="HAS_$secret"
+            if [[ "${!available}" != true ]]; then
+              echo "::error::Organization signing input $secret is unavailable to this workflow."
+              exit 1
+            fi
+          done
+          if [[ ! "${EXPECTED_CERT//:/}" =~ ^[[:xdigit:]]{64}$ ]]; then
+            echo "::error::Set ANDROID_SIGNING_CERT_SHA256 to the existing APK signing certificate's SHA-256."
+            exit 1
+          fi
+
+  test:
+    name: Lint and test
+    needs: version
+    if: needs.version.outputs.tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build
       - run: npm run lint -w @colota/mobile
       - run: npx -w @colota/mobile tsc --noEmit
-      - run: npm test -w @colota/mobile
+      - run: npm test -w @colota/mobile -- --runInBand
       - name: Run Kotlin unit tests
-        run: |
-          cd apps/mobile/android
-          chmod +x gradlew
-          ./gradlew testGmsDebugUnitTest testFossDebugUnitTest --no-daemon
+        working-directory: apps/mobile/android
+        run: ./gradlew testGmsDebugUnitTest testFossDebugUnitTest --no-daemon
 
-  build-gms:
-    name: Build GMS Release APK
-    needs: test
+  build:
+    name: Build and verify ${{ matrix.flavor }} APKs
+    needs: [version, test]
     runs-on: ubuntu-latest
-
+    strategy:
+      matrix:
+        flavor: [gms, foss]
     steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build
 
-      - name: Setup build environment
-        uses: ./.github/actions/setup-build
-
-      - name: Append signing config to gradle.properties
-        run: |
-          cat <<EOF >> apps/mobile/android/gradle.properties
-          MYAPP_UPLOAD_STORE_FILE=release.keystore
-          MYAPP_UPLOAD_STORE_PASSWORD=${{ secrets.KEYSTORE_PASSWORD }}
-          MYAPP_UPLOAD_KEY_ALIAS=${{ secrets.KEY_ALIAS }}
-          MYAPP_UPLOAD_KEY_PASSWORD=${{ secrets.KEY_PASSWORD }}
-          EOF
-
-      - name: Decode keystore
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-        run: echo $KEYSTORE_BASE64 | base64 -d > apps/mobile/android/app/release.keystore
-
-      - name: Validate signing inputs
-        run: |
-          test -f apps/mobile/android/app/release.keystore || (echo "Keystore missing" && exit 1)
-          test -n "${{ secrets.KEYSTORE_PASSWORD }}" || exit 1
-          test -n "${{ secrets.KEY_ALIAS }}" || exit 1
-          test -n "${{ secrets.KEY_PASSWORD }}" || exit 1
-
-      - name: Build GMS per-arch APKs
-        run: |
-          cd apps/mobile/android
-          chmod +x gradlew
-          ./gradlew assembleGmsRelease --no-daemon
-
-      - name: Save per-arch APKs
-        run: mkdir -p /tmp/gms-apks && cp apps/mobile/android/app/build/outputs/apk/gms/release/*.apk /tmp/gms-apks/
-
-      - name: Build GMS universal APK
-        run: |
-          sed -i 's/enable !gradle.*/enable false/' apps/mobile/android/app/build.gradle
-          cd apps/mobile/android
-          ./gradlew assembleGmsRelease --no-daemon
-
-      - name: Collect all GMS APKs
-        run: cp /tmp/gms-apks/*.apk apps/mobile/android/app/build/outputs/apk/gms/release/
-
-      - name: Upload GMS APKs
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: gms-release-apks
-          path: apps/mobile/android/app/build/outputs/apk/gms/release/*.apk
-
-      - name: Secure Cleanup
-        if: always()
-        run: |
-          rm -f apps/mobile/android/app/release.keystore
-          rm -f apps/mobile/android/gradle.properties
-
-  build-foss:
-    name: Build FOSS Release APK
-    needs: test
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-
-      - name: Setup build environment
-        uses: ./.github/actions/setup-build
-
-      - name: Patch node_modules for reproducible builds
+      - name: Apply FOSS reproducible build adjustments
+        if: matrix.flavor == 'foss'
         run: |
           sed -i 's/getHostIpAddress(),/project.properties["reactNativeDevServerIp"]?.toString() ?: "localhost",/' \
             node_modules/@react-native/gradle-plugin/react-native-gradle-plugin/src/main/kotlin/com/facebook/react/utils/AgpConfiguratorUtils.kt
           sed -i '/^project(rnscreens)/a add_link_options(-Wl,--build-id=none)' \
             node_modules/react-native-screens/android/CMakeLists.txt
 
-      - name: Append signing config to gradle.properties
-        run: |
-          cat <<EOF >> apps/mobile/android/gradle.properties
-          MYAPP_UPLOAD_STORE_FILE=release.keystore
-          MYAPP_UPLOAD_STORE_PASSWORD=${{ secrets.KEYSTORE_PASSWORD }}
-          MYAPP_UPLOAD_KEY_ALIAS=${{ secrets.KEY_ALIAS }}
-          MYAPP_UPLOAD_KEY_PASSWORD=${{ secrets.KEY_PASSWORD }}
-          EOF
-
-      - name: Decode keystore
+      - name: Sign APKs with the organization keystore
+        working-directory: apps/mobile/android
         env:
+          FLAVOR: ${{ matrix.flavor }}
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-        run: echo $KEYSTORE_BASE64 | base64 -d > apps/mobile/android/app/release.keystore
-
-      - name: Validate signing inputs
+          ORG_GRADLE_PROJECT_MYAPP_UPLOAD_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          ORG_GRADLE_PROJECT_MYAPP_UPLOAD_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          ORG_GRADLE_PROJECT_MYAPP_UPLOAD_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          test -f apps/mobile/android/app/release.keystore || (echo "Keystore missing" && exit 1)
-          test -n "${{ secrets.KEYSTORE_PASSWORD }}" || exit 1
-          test -n "${{ secrets.KEY_ALIAS }}" || exit 1
-          test -n "${{ secrets.KEY_PASSWORD }}" || exit 1
+          : "${KEYSTORE_BASE64:?Missing organization KEYSTORE_BASE64}"
+          : "${ORG_GRADLE_PROJECT_MYAPP_UPLOAD_STORE_PASSWORD:?Missing organization KEYSTORE_PASSWORD}"
+          : "${ORG_GRADLE_PROJECT_MYAPP_UPLOAD_KEY_ALIAS:?Missing organization KEY_ALIAS}"
+          : "${ORG_GRADLE_PROJECT_MYAPP_UPLOAD_KEY_PASSWORD:?Missing organization KEY_PASSWORD}"
+          umask 077
+          ORG_GRADLE_PROJECT_MYAPP_UPLOAD_STORE_FILE="$(mktemp "$RUNNER_TEMP/colota-release.XXXXXX")"
+          export ORG_GRADLE_PROJECT_MYAPP_UPLOAD_STORE_FILE
+          trap 'rm -f "$ORG_GRADLE_PROJECT_MYAPP_UPLOAD_STORE_FILE"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$ORG_GRADLE_PROJECT_MYAPP_UPLOAD_STORE_FILE"
+          unset KEYSTORE_BASE64
+          ./gradlew "assemble${FLAVOR^}Release" -PgithubReleaseUpdates=true --no-daemon
 
-      - name: Build FOSS per-arch APKs
+      - name: Verify the signing certificate on every APK
+        working-directory: apps/mobile/android
+        env:
+          FLAVOR: ${{ matrix.flavor }}
+          EXPECTED_CERT: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
         run: |
-          cd apps/mobile/android
-          chmod +x gradlew
-          ./gradlew assembleFossRelease --no-daemon
+          expected="${EXPECTED_CERT//:/}"
+          expected="${expected,,}"
+          if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Set the organization variable ANDROID_SIGNING_CERT_SHA256 to the existing APK signing certificate's SHA-256."
+            exit 1
+          fi
+          build_tools="$(sed -n 's/.*buildToolsVersion = "\([^"]*\)".*/\1/p' build.gradle)"
+          apksigner="$ANDROID_HOME/build-tools/$build_tools/apksigner"
+          cd "app/build/outputs/apk/$FLAVOR/release"
+          mv "app-$FLAVOR-universal-release.apk" "app-$FLAVOR-release.apk"
+          for apk in *.apk; do
+            certificates="$("$apksigner" verify --print-certs "$apk")"
+            # Recent Build Tools print the signer for each verified signature scheme.
+            actual="$(sed -nE 's/^(Signer #[0-9]+|V[0-9.]+ Signer( #[0-9]+)?:) certificate SHA-256 digest: ([[:xdigit:]]{64})$/\3/p' <<< "$certificates" | sort -u)"
+            if [[ "${actual,,}" != "$expected" ]]; then
+              echo "::error file=$apk::APK signing certificate does not match the organization certificate."
+              exit 1
+            fi
+          done
 
-      - name: Save per-arch APKs
-        run: mkdir -p /tmp/foss-apks && cp apps/mobile/android/app/build/outputs/apk/foss/release/*.apk /tmp/foss-apks/
-
-      - name: Build FOSS universal APK (for F-Droid reproducible builds)
-        run: |
-          sed -i 's/enable !gradle.*/enable false/' apps/mobile/android/app/build.gradle
-          cd apps/mobile/android
-          ./gradlew assembleFossRelease --no-daemon
-
-      - name: Collect all FOSS APKs
-        run: cp /tmp/foss-apks/*.apk apps/mobile/android/app/build/outputs/apk/foss/release/
-
-      - name: Upload FOSS APKs
+      - name: Upload verified APKs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: foss-release-apks
-          path: apps/mobile/android/app/build/outputs/apk/foss/release/*.apk
-
-      - name: Secure Cleanup
-        if: always()
-        run: |
-          rm -f apps/mobile/android/app/release.keystore
-          rm -f apps/mobile/android/gradle.properties
+          name: apk-${{ matrix.flavor }}
+          path: apps/mobile/android/app/build/outputs/apk/${{ matrix.flavor }}/release/*.apk
+          if-no-files-found: error
 
   release:
     name: Publish GitHub Release
-    needs: [build-gms, build-foss]
+    needs: [version, build]
+    if: github.event_name != 'workflow_dispatch' || inputs.publish
     runs-on: ubuntu-latest
     permissions:
       contents: write
-
     steps:
-      - name: Download GMS APKs
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: gms-release-apks
-          path: apks/gms
+          pattern: apk-*
+          path: apks
+          merge-multiple: true
 
-      - name: Download FOSS APKs
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: foss-release-apks
-          path: apks/foss
-
-      - name: Upload APKs to GitHub Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
-        with:
-          draft: true
-          prerelease: ${{ contains(github.ref, '-') }}
-          files: |
-            apks/gms/*.apk
-            apks/foss/*.apk
+      - name: Publish APKs and update metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+          VERSION: ${{ needs.version.outputs.version }}
+          CODE: ${{ needs.version.outputs.code }}
+        run: |
+          gms_sha="$(sha256sum apks/app-gms-release.apk | cut -d ' ' -f 1)"
+          foss_sha="$(sha256sum apks/app-foss-release.apk | cut -d ' ' -f 1)"
+          jq -n --arg version "$VERSION" --argjson code "$CODE" --arg gms "$gms_sha" --arg foss "$foss_sha" \
+            '{versionName: $version, versionCode: $code, sha256: {gms: $gms, foss: $foss}}' > apks/colota-update.json
+          release="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq ".[] | select(.tag_name == \"$TAG\") | {draft, target_commitish}")"
+          if [[ -z "$release" ]]; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "$TAG" --generate-notes --draft
+          elif [[ "$(jq -r .draft <<< "$release")" != true ||
+                  "$(jq -r .target_commitish <<< "$release")" != "$GITHUB_SHA" ]]; then
+            echo "::error::The release is already published or its draft targets a different commit."
+            exit 1
+          fi
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber apks/*.apk apks/colota-update.json
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
