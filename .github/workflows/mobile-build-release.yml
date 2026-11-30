@@ -33,6 +33,7 @@ jobs:
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
       code: ${{ steps.version.outputs.code }}
+      certificate: ${{ steps.signing.outputs.certificate }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -45,13 +46,13 @@ jobs:
           PUBLISH_RELEASE: ${{ inputs.publish }}
         run: node .github/scripts/android-release-version.mjs
       - name: Check organization signing configuration
+        id: signing
         if: steps.version.outputs.tag != ''
         env:
           HAS_ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
           HAS_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
           HAS_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS != '' }}
           HAS_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD != '' }}
-          EXPECTED_CERT: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
         run: |
           for secret in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
             available="HAS_$secret"
@@ -60,10 +61,12 @@ jobs:
               exit 1
             fi
           done
-          if [[ ! "${EXPECTED_CERT//:/}" =~ ^[[:xdigit:]]{64}$ ]]; then
-            echo "::error::Set ANDROID_SIGNING_CERT_SHA256 to the existing APK signing certificate's SHA-256."
+          certificate="$(cat .github/android-signing-cert.sha256)"
+          if [[ ! "$certificate" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error file=.github/android-signing-cert.sha256::Invalid Android signing certificate fingerprint."
             exit 1
           fi
+          printf 'certificate=%s\n' "$certificate" >> "$GITHUB_OUTPUT"
 
   test:
     name: Lint and test
@@ -128,14 +131,9 @@ jobs:
         working-directory: apps/mobile/android
         env:
           FLAVOR: ${{ matrix.flavor }}
-          EXPECTED_CERT: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
+          EXPECTED_CERT: ${{ needs.version.outputs.certificate }}
         run: |
-          expected="${EXPECTED_CERT//:/}"
-          expected="${expected,,}"
-          if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
-            echo "::error::Set the organization variable ANDROID_SIGNING_CERT_SHA256 to the existing APK signing certificate's SHA-256."
-            exit 1
-          fi
+          : "${EXPECTED_CERT:?Missing pinned Android signing certificate fingerprint}"
           build_tools="$(sed -n 's/.*buildToolsVersion = "\([^"]*\)".*/\1/p' build.gradle)"
           apksigner="$ANDROID_HOME/build-tools/$build_tools/apksigner"
           cd "app/build/outputs/apk/$FLAVOR/release"
@@ -144,7 +142,7 @@ jobs:
             certificates="$("$apksigner" verify --print-certs "$apk")"
             # Recent Build Tools print the signer for each verified signature scheme.
             actual="$(sed -nE 's/^(Signer #[0-9]+|V[0-9.]+ Signer( #[0-9]+)?:) certificate SHA-256 digest: ([[:xdigit:]]{64})$/\3/p' <<< "$certificates" | sort -u)"
-            if [[ "${actual,,}" != "$expected" ]]; then
+            if [[ "${actual,,}" != "$EXPECTED_CERT" ]]; then
               echo "::error file=$apk::APK signing certificate does not match the organization certificate."
               exit 1
             fi
