@@ -47,13 +47,13 @@ jobs:
       - name: Check organization signing configuration
         if: steps.version.outputs.tag != ''
         env:
-          HAS_KEYSTORE: ${{ secrets.KEYSTORE_BASE64 != '' }}
-          HAS_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD != '' }}
-          HAS_KEY_ALIAS: ${{ secrets.KEY_ALIAS != '' }}
-          HAS_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD != '' }}
+          HAS_ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+          HAS_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
+          HAS_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS != '' }}
+          HAS_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD != '' }}
           EXPECTED_CERT: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
         run: |
-          for secret in KEYSTORE STORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+          for secret in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
             available="HAS_$secret"
             if [[ "${!available}" != true ]]; then
               echo "::error::Organization signing input $secret is unavailable to this workflow."
@@ -107,21 +107,21 @@ jobs:
         working-directory: apps/mobile/android
         env:
           FLAVOR: ${{ matrix.flavor }}
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          ORG_GRADLE_PROJECT_MYAPP_UPLOAD_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          ORG_GRADLE_PROJECT_MYAPP_UPLOAD_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          ORG_GRADLE_PROJECT_MYAPP_UPLOAD_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ORG_GRADLE_PROJECT_MYAPP_UPLOAD_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ORG_GRADLE_PROJECT_MYAPP_UPLOAD_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ORG_GRADLE_PROJECT_MYAPP_UPLOAD_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          : "${KEYSTORE_BASE64:?Missing organization KEYSTORE_BASE64}"
-          : "${ORG_GRADLE_PROJECT_MYAPP_UPLOAD_STORE_PASSWORD:?Missing organization KEYSTORE_PASSWORD}"
-          : "${ORG_GRADLE_PROJECT_MYAPP_UPLOAD_KEY_ALIAS:?Missing organization KEY_ALIAS}"
-          : "${ORG_GRADLE_PROJECT_MYAPP_UPLOAD_KEY_PASSWORD:?Missing organization KEY_PASSWORD}"
+          : "${ANDROID_KEYSTORE_BASE64:?Missing organization ANDROID_KEYSTORE_BASE64}"
+          : "${ORG_GRADLE_PROJECT_MYAPP_UPLOAD_STORE_PASSWORD:?Missing organization ANDROID_KEYSTORE_PASSWORD}"
+          : "${ORG_GRADLE_PROJECT_MYAPP_UPLOAD_KEY_ALIAS:?Missing organization ANDROID_KEY_ALIAS}"
+          : "${ORG_GRADLE_PROJECT_MYAPP_UPLOAD_KEY_PASSWORD:?Missing organization ANDROID_KEY_PASSWORD}"
           umask 077
           ORG_GRADLE_PROJECT_MYAPP_UPLOAD_STORE_FILE="$(mktemp "$RUNNER_TEMP/colota-release.XXXXXX")"
           export ORG_GRADLE_PROJECT_MYAPP_UPLOAD_STORE_FILE
           trap 'rm -f "$ORG_GRADLE_PROJECT_MYAPP_UPLOAD_STORE_FILE"' EXIT
-          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$ORG_GRADLE_PROJECT_MYAPP_UPLOAD_STORE_FILE"
-          unset KEYSTORE_BASE64
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ORG_GRADLE_PROJECT_MYAPP_UPLOAD_STORE_FILE"
+          unset ANDROID_KEYSTORE_BASE64
           ./gradlew "assemble${FLAVOR^}Release" -PgithubReleaseUpdates=true --no-daemon
 
       - name: Verify the signing certificate on every APK

@@ -9,7 +9,7 @@
 
 ## Signing and in-app updates
 
-- Grant this repository access to the organization's existing Actions Secrets `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS` and `KEY_PASSWORD`. `KEYSTORE_BASE64` holds the base64-encoded Android keystore. Use the original certificate for every update.
+- Grant this repository access to the organization's existing Actions Secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`. `ANDROID_KEYSTORE_BASE64` holds the base64-encoded Android keystore. Use the original certificate for every update.
 - Grant access to the organization Actions variable `ANDROID_SIGNING_CERT_SHA256`. Its value is the SHA-256 fingerprint of the existing Android APK signing certificate. You can read it from an existing signed APK with `apksigner verify --print-certs path/to/app.apk`. The signing step rejects missing credentials, and verification rejects a different certificate.
 - GitHub release builds enable the updater under **Settings → About → Update app**. Keep the universal `app-gms-release.apk`, `app-foss-release.apk` and generated `colota-update.json` together on the latest stable release. The app reads them from `CodexSpaceSafe-Projects/colota` and hands the verified APK to Android for installation.
 - Install a GitHub release APK once to get the updater. Android handles install-source permission and asks the user to confirm each installation.
