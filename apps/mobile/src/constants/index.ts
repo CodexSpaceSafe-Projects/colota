@@ -114,6 +114,5 @@ export const MAP_STYLE_URL_LIGHT = "https://maps.mxd.codes/styles/bright/style.j
 export const MAP_STYLE_URL_DARK = "https://maps.mxd.codes/styles/dark/style.json"
 
 // URLs
-export { REPO_URL, ISSUES_URL, PRIVACY_POLICY_URL, RELEASES_URL, SUPPORT_URL, PLAY_STORE_WEB_URL } from "@colota/shared"
-/** market:// opens the Play app straight on the listing; the https form is the fallback. */
-export const PLAY_STORE_MARKET_URL = "market://details?id=com.Colota"
+export { REPO_URL, ISSUES_URL, PRIVACY_POLICY_URL, SUPPORT_URL } from "@colota/shared"
+export const RELEASES_URL = "https://github.com/CodexSpaceSafe-Projects/colota/releases"

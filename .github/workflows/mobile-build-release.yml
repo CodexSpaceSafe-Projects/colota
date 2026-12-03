@@ -127,7 +127,7 @@ jobs:
           unset ANDROID_KEYSTORE_BASE64
           ./gradlew "assemble${FLAVOR^}Release" -PgithubReleaseUpdates=true --no-daemon
 
-      - name: Verify the signing certificate on every APK
+      - name: Verify the package and signing certificate on every APK
         working-directory: apps/mobile/android
         env:
           FLAVOR: ${{ matrix.flavor }}
@@ -136,9 +136,15 @@ jobs:
           : "${EXPECTED_CERT:?Missing pinned Android signing certificate fingerprint}"
           build_tools="$(sed -n 's/.*buildToolsVersion = "\([^"]*\)".*/\1/p' build.gradle)"
           apksigner="$ANDROID_HOME/build-tools/$build_tools/apksigner"
+          aapt2="$ANDROID_HOME/build-tools/$build_tools/aapt2"
           cd "app/build/outputs/apk/$FLAVOR/release"
           mv "app-$FLAVOR-universal-release.apk" "app-$FLAVOR-release.apk"
           for apk in *.apk; do
+            badging="$("$aapt2" dump badging "$apk")"
+            if ! grep -Fq "package: name='com.codexspacesafe.colota' " <<< "$badging"; then
+              echo "::error file=$apk::Expected the standalone Colota GitHub application ID."
+              exit 1
+            fi
             certificates="$("$apksigner" verify --print-certs "$apk")"
             # Recent Build Tools print the signer for each verified signature scheme.
             actual="$(sed -nE 's/^(Signer #[0-9]+|V[0-9.]+ Signer( #[0-9]+)?:) certificate SHA-256 digest: ([[:xdigit:]]{64})$/\3/p' <<< "$certificates" | sort -u)"
@@ -163,6 +169,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: apk-*
@@ -183,8 +192,13 @@ jobs:
           release="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
             --jq ".[] | select(.tag_name == \"$TAG\") | {draft, target_commitish}")"
           if [[ -z "$release" ]]; then
+            release_notes=()
+            changelog="fastlane/metadata/android/en-US/changelogs/$CODE.txt"
+            if [[ -s "$changelog" ]]; then
+              release_notes=(--notes-file "$changelog")
+            fi
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-              --title "$TAG" --generate-notes --draft
+              --title "$TAG" --generate-notes "${release_notes[@]}" --draft
           elif [[ "$(jq -r .draft <<< "$release")" != true ||
                   "$(jq -r .target_commitish <<< "$release")" != "$GITHUB_SHA" ]]; then
             echo "::error::The release is already published or its draft targets a different commit."

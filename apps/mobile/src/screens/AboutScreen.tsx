@@ -7,6 +7,7 @@ import React, { useCallback, useState } from "react"
 import { Image, Linking, ScrollView, StyleSheet, Text, View } from "react-native"
 import { Code, Download, ExternalLink, FileText, ScrollText } from "lucide-react-native"
 import { radius } from "@colota/shared"
+import { displayName } from "../../app.json"
 import { Card, Container, Divider, ListItem, SectionTitle } from "../components"
 import { useTheme } from "../hooks/useTheme"
 import NativeLocationService from "../services/NativeLocationService"
@@ -54,7 +55,7 @@ export function AboutScreen({}: ScreenProps) {
           <View style={styles.appIconContainer}>
             <Image source={icon} style={styles.appIcon} resizeMode="contain" />
           </View>
-          <Text style={[styles.name, { color: colors.text }]}>Colota</Text>
+          <Text style={[styles.name, { color: colors.text }]}>{displayName}</Text>
           <Text style={[styles.version, { color: colors.textSecondary }]} testID="about-version">
             Version {buildLine(build)}
           </Text>

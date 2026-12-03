@@ -38,19 +38,19 @@ export function getVariantLabel(flavor: string): string {
     case "foss":
       return "FOSS"
     case "gms":
-      return "Google Play"
+      return "GMS"
     default:
       return flavor || t("common.unknown")
   }
 }
 
-/** "1.16.0 · Google Play": the hub's About row, under the word Version. */
+/** The Settings screen's About row shows the version and flavor. */
 export function versionLine(config: { VERSION_NAME: string; FLAVOR: string } | null): string {
   if (!config) return t("common.unknown")
   return `${config.VERSION_NAME} · ${getVariantLabel(config.FLAVOR)}`
 }
 
-/** "1.16.0 (48) · Google Play": a versionName has shipped under two codes, so About prints the code. */
+/** The About screen shows the version code as well, since two builds can share a version name. */
 export function buildLine(config: { VERSION_NAME: string; VERSION_CODE: number; FLAVOR: string } | null): string {
   if (!config) return t("common.unknown")
   return `${config.VERSION_NAME} (${config.VERSION_CODE}) · ${getVariantLabel(config.FLAVOR)}`

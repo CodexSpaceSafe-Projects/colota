@@ -78,7 +78,7 @@ The app reads build configuration from `apps/mobile/android/app/build.gradle`. K
 
 | Property            | Default      | Description                |
 | ------------------- | ------------ | -------------------------- |
-| `applicationId`     | `com.Colota` | Android package identifier |
+| `applicationId`     | `com.codexspacesafe.colota` | Android package identifier for Colota GitHub |
 | `minSdkVersion`     | 26           | Minimum Android 8.0        |
 | `targetSdkVersion`  | 36           | Target Android 16          |
 | `compileSdkVersion` | 36           | Compile against Android 16 |

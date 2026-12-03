@@ -1,5 +1,4 @@
 <resources>
-    <string name="app_name" translatable="false">Colota</string>
     <string name="shortcut_start_short">开始</string>
     <string name="shortcut_start_long">开始跟踪</string>
     <string name="shortcut_stop_short">停止</string>

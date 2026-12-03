@@ -27,7 +27,6 @@ import {
   ScrollText,
   Sparkles,
   Share2,
-  Star,
   UserRoundPen
 } from "lucide-react-native"
 import { getTimeFormat, getUnitSystem } from "../utils/geo"
@@ -42,7 +41,7 @@ import { backupRowSub } from "../utils/backupState"
 import { transferRowSub } from "../utils/locationTransfer"
 import { logger } from "../utils/logger"
 import { useTranslation } from "../i18n/useTranslation"
-import { space, RELEASES_URL, ISSUES_URL, SUPPORT_URL, PLAY_STORE_MARKET_URL, PLAY_STORE_WEB_URL } from "../constants"
+import { space, RELEASES_URL, ISSUES_URL, SUPPORT_URL } from "../constants"
 
 type Props = RootScreenProps<"Settings">
 
@@ -163,22 +162,16 @@ export function SettingsScreen({ navigation }: Props) {
   const serverTint = server.tone === "error" ? colors.error : server.tone === "warning" ? colors.warning : undefined
 
   const openLink = useCallback(
-    async (url: string, fallback?: string) => {
+    async (url: string) => {
       try {
         await Linking.openURL(url)
       } catch (err) {
-        if (fallback) {
-          openLink(fallback)
-          return
-        }
         logger.error("[SettingsScreen] Failed to open a link:", err)
         showAlert(t("common.error"), t("settings.linkError"), "error")
       }
     },
     [t]
   )
-
-  const isPlayBuild = NativeLocationService.getBuildConfig()?.FLAVOR === "gms"
 
   return (
     <Container>
@@ -299,7 +292,7 @@ export function SettingsScreen({ navigation }: Props) {
               testID="nav-whats-new"
               icon={Sparkles}
               label={t("settings.whatsNew")}
-              sub="colota.app/releases"
+              sub={RELEASES_URL.replace("https://", "")}
               trailingIcon={ExternalLink}
               accessibilityRole="link"
               onPress={() => openLink(RELEASES_URL)}
@@ -310,21 +303,6 @@ export function SettingsScreen({ navigation }: Props) {
         <View style={styles.section}>
           <SectionTitle>{t("settings.section.about")}</SectionTitle>
           <Card rows>
-            {isPlayBuild && (
-              <>
-                <ListItem
-                  testID="nav-rate"
-                  icon={Star}
-                  label={t("settings.rate")}
-                  sub="Google Play"
-                  trailingIcon={ExternalLink}
-                  accessibilityRole="link"
-                  accessibilityHint={t("settings.rate.hint")}
-                  onPress={() => openLink(PLAY_STORE_MARKET_URL, PLAY_STORE_WEB_URL)}
-                />
-                <Divider tight inset />
-              </>
-            )}
             <ListItem
               testID="nav-support"
               icon={Heart}

@@ -1,4 +1,4 @@
-appId: com.Colota
+appId: com.codexspacesafe.colota
 ---
 - launchApp
 - setLocation:

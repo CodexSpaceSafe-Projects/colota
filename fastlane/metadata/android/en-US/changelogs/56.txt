@@ -1,1 +1,2 @@
 - Fixed a setup link that switches the server template keeping the old field names, custom fields and HTTP method
+- Colota GitHub now installs separately from the Google Play app. To migrate, go to Settings → Backup & Restore in the old app, export a backup, and restore it in Colota GitHub.

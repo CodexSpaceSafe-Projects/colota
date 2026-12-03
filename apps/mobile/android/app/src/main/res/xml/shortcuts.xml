@@ -9,7 +9,7 @@
         android:shortcutLongLabel="@string/shortcut_start_long">
         <intent
             android:action="com.Colota.ACTION_SHORTCUT_START"
-            android:targetPackage="com.Colota"
+            android:targetPackage="@string/shortcut_target_package"
             android:targetClass="com.Colota.triggers.ShortcutHandlerActivity" />
         <categories android:name="android.shortcut.conversation" />
     </shortcut>
@@ -22,7 +22,7 @@
         android:shortcutLongLabel="@string/shortcut_stop_long">
         <intent
             android:action="com.Colota.ACTION_SHORTCUT_STOP"
-            android:targetPackage="com.Colota"
+            android:targetPackage="@string/shortcut_target_package"
             android:targetClass="com.Colota.triggers.ShortcutHandlerActivity" />
         <categories android:name="android.shortcut.conversation" />
     </shortcut>

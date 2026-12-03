@@ -92,11 +92,12 @@ android {
 
     namespace = "com.Colota"
     defaultConfig {
-        applicationId "com.Colota"
+        applicationId "com.codexspacesafe.colota"
+        resValue "string", "shortcut_target_package", applicationId
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 55
-        versionName "1.22.0"
+        versionCode 56
+        versionName "1.22.1"
         buildConfigField "boolean", "GITHUB_RELEASE_UPDATES", githubReleaseUpdates.toString()
 
         // Strip Build IDs for reproducible builds (IzzyOnDroid/F-Droid)

@@ -65,7 +65,7 @@ describe("AboutScreen", () => {
   it("prints the app's name and the version line with the build code the changelog files are keyed by", () => {
     const api = renderScreen()
 
-    expect(api.getByText("Colota")).toBeTruthy()
+    expect(api.getByText("Colota GitHub")).toBeTruthy()
     expect(api.getByText("Version 1.3.0 (10) · FOSS")).toBeTruthy()
     expect(api.queryByTestId("update-app")).toBeNull()
   })

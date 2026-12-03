@@ -914,8 +914,6 @@
   "settings.offlineMaps.areas_other": "{{n}} areas",
   "settings.offlineMaps.none": "No saved areas",
   "settings.profiles.none": "No profiles yet",
-  "settings.rate": "Rate the app",
-  "settings.rate.hint": "Opens Colota in Google Play",
   "settings.section.about": "About",
   "settings.section.data": "Data",
   "settings.section.display": "Display",

@@ -196,7 +196,6 @@ describe("SettingsScreen", () => {
         "nav-logging",
         "nav-feedback",
         "nav-whats-new",
-        "nav-rate",
         "nav-support",
         "nav-about"
       ])
@@ -424,11 +423,11 @@ describe("SettingsScreen", () => {
       await waitFor(() => expect(mockGetStats).toHaveBeenCalled())
 
       expect(api.getByText("github.com/dietrichmax/colota/issues")).toBeTruthy()
-      expect(api.getByText("colota.app/releases")).toBeTruthy()
+      expect(api.getByText("github.com/CodexSpaceSafe-Projects/colota/releases")).toBeTruthy()
       expect(api.getByText("mxd.codes/support")).toBeTruthy()
       expect(meta(api, "nav-feedback")[2]).toBe("link")
       expect(api.getByTestId("nav-feedback").props.accessibilityHint).toBe("Opens Feedback & help in the browser")
-      expect(api.getByTestId("nav-rate").props.accessibilityHint).toBe("Opens Colota in Google Play")
+      expect(api.queryByTestId("nav-rate")).toBeNull()
       expect(meta(api, "nav-about")[2]).toBe("chevron")
     })
 
@@ -440,30 +439,23 @@ describe("SettingsScreen", () => {
       fireEvent.press(api.getByTestId("nav-feedback"))
       expect(spy).toHaveBeenLastCalledWith("https://github.com/dietrichmax/colota/issues")
       fireEvent.press(api.getByTestId("nav-whats-new"))
-      expect(spy).toHaveBeenLastCalledWith("https://colota.app/releases")
+      expect(spy).toHaveBeenLastCalledWith("https://github.com/CodexSpaceSafe-Projects/colota/releases")
       fireEvent.press(api.getByTestId("nav-support"))
       expect(spy).toHaveBeenLastCalledWith("https://mxd.codes/support")
       spy.mockRestore()
     })
 
-    it("falls back to the Play website when the store app is not there, and reports a dead link", async () => {
-      const spy = jest
-        .spyOn(Linking, "openURL")
-        .mockRejectedValueOnce(new Error("no activity"))
-        .mockResolvedValue(undefined)
+    it("reports a link the device could not open", async () => {
+      const spy = jest.spyOn(Linking, "openURL").mockRejectedValue(new Error("no browser"))
       const api = renderScreen()
       await waitFor(() => expect(mockGetStats).toHaveBeenCalled())
 
-      fireEvent.press(api.getByTestId("nav-rate"))
-      await waitFor(() => expect(spy).toHaveBeenCalledWith("https://play.google.com/store/apps/details?id=com.Colota"))
-
-      spy.mockRejectedValue(new Error("no browser"))
       fireEvent.press(api.getByTestId("nav-support"))
       await waitFor(() => expect(mockShowAlert).toHaveBeenCalledWith("Error", "Could not open the link.", "error"))
       spy.mockRestore()
     })
 
-    it("hides Rate the app on the FOSS build, where a Play listing is a dead end", async () => {
+    it("shows the FOSS flavor and the support link", async () => {
       mockFlavor = "foss"
       const api = renderScreen()
 
@@ -475,7 +467,7 @@ describe("SettingsScreen", () => {
     it("prints the build on the About row in the words the About screen uses", async () => {
       const api = renderScreen()
 
-      expect(await api.findByText("Version 1.16.0 · Google Play")).toBeTruthy()
+      expect(await api.findByText("Version 1.16.0 · GMS")).toBeTruthy()
     })
   })
 })

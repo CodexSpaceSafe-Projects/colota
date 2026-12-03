@@ -66,7 +66,7 @@ A short toast confirms each action.
 2. Add action → **System** → **Send Intent**
 3. Set **Action** to `com.Colota.action.START_TRACKING` (or `STOP_TRACKING`)
 4. Set **Target** to **Broadcast Receiver**
-5. Set **Package** to `com.Colota`
+5. Set **Package** to `com.codexspacesafe.colota` for Colota GitHub
 
 ### Security note
 
