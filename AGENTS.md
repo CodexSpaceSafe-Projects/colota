@@ -9,7 +9,7 @@
 
 ## Signing and in-app updates
 
-- GMS and FOSS use the Colota GitHub application ID `com.codexspacesafe.colota`. Android treats it as a separate installation. To migrate from an older build with the official app ID, export a backup in **Settings → Backup & Restore**, then restore it in Colota GitHub.
+- GitHub builds of GMS and FOSS use the application ID `com.codexspacesafe.colota`. Android treats this as a separate installation. To migrate from an older build with the official app ID, export a backup in **Settings → Backup & Restore**, then restore it in the GitHub build.
 - Grant this repository access to the organization's existing Actions Secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`. `ANDROID_KEYSTORE_BASE64` holds the base64-encoded Android keystore. Use the original certificate for every update.
 - `.github/android-signing-cert.sha256` pins the SHA-256 fingerprint of the organization's existing Android signing certificate. Actions verifies every APK against it. Android requires the original signing certificate for users to install an update over an existing copy.
 - GitHub release builds enable the updater under **Settings → About → Update app**. Keep the universal `app-gms-release.apk`, `app-foss-release.apk` and generated `colota-update.json` together on the latest stable release. The app reads them from `CodexSpaceSafe-Projects/colota` and hands the verified APK to Android for installation.

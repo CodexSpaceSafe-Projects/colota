@@ -1,0 +1,1 @@
+- Show Colota as the app name in the launcher and About screen.
