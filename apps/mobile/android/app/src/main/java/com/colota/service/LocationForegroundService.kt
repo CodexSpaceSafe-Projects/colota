@@ -34,12 +34,15 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.*
 import androidx.core.app.ServiceCompat
+import com.Colota.location.BackgroundLocationBackup
 import com.Colota.location.LocationProvider
 import com.Colota.location.LocationProviderFactory
 import com.Colota.location.LocationUpdateCallback
 import kotlinx.coroutines.*
 import kotlin.coroutines.resume
 import java.util.Locale
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /** Foreground service for continuous GPS tracking and location syncing. */
 class LocationForegroundService : Service() {
@@ -71,6 +74,7 @@ class LocationForegroundService : Service() {
     @Volatile private var lastFixAtUptimeMs: Long = 0L
     @Volatile private var lastFixEpochMs: Long = 0L
     private val startedAtMs: Long = System.currentTimeMillis()
+    private val recoveryStartedAtNanos = AtomicLong()
     @Volatile private var motionDetector: MotionStateDetector? = null
     /** A new anchor starts a new impossible-travel run, since a run counts rejections against one anchor. */
     @Volatile private var lastKnownLocation: Location? = null
@@ -206,6 +210,16 @@ class LocationForegroundService : Service() {
         const val ACTION_RECHECK_PROFILES = "com.Colota.RECHECK_PROFILES"
         const val ACTION_RESUME_TRACKING = "com.Colota.ACTION_RESUME_TRACKING"
         private const val EXTRA_RESUME_REASON = "resume_reason"
+        private val MIN_FOREGROUND_FIX_WINDOW_NANOS = TimeUnit.MINUTES.toNanos(2)
+        private val lastSavedForegroundFixNanos = AtomicLong()
+        @Volatile private var foregroundFixWindowNanos = MIN_FOREGROUND_FIX_WINDOW_NANOS
+
+        internal fun isForegroundRecording(location: Location): Boolean {
+            val lastSaved = lastSavedForegroundFixNanos.get()
+            // Keep older points from delayed batches so they can fill a gap before this fix.
+            return isStarted && lastSaved > 0L &&
+                location.elapsedRealtimeNanos - lastSaved in 0L..foregroundFixWindowNanos
+        }
         /** Internal stop request from triggers (broadcast receiver, shortcut activity). */
         const val ACTION_STOP_REQUEST = "com.Colota.ACTION_STOP_REQUEST"
         const val EXTRA_STOP_REASON = "stop_reason"
@@ -254,6 +268,7 @@ class LocationForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         isRunning = true
+        lastSavedForegroundFixNanos.set(0L)
 
         serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
@@ -267,7 +282,6 @@ class LocationForegroundService : Service() {
         networkManager = NetworkManager(this, networkMonitor)
         geofenceHelper = GeofenceHelper(this)
         geofenceTransitions = GeofenceTransitions(geofenceHelper, dbHelper)
-        secureStorage = SecureStorageHelper.getInstance(this)
         syncManager = SyncManager(dbHelper, networkManager, networkMonitor, serviceScope!!)
         profileHelper = ProfileHelper(this)
         profileManager = ProfileManager(
@@ -331,6 +345,25 @@ class LocationForegroundService : Service() {
         val action = if (promoted) null else requestedAction
         val isLightweight = action in LIGHTWEIGHT_ACTIONS
         val explicitStart = !isLightweight && !promoted && intent != null && action != ACTION_RESUME_TRACKING
+        val resumeReason = intent?.getStringExtra(EXTRA_RESUME_REASON)
+        val restoring = !isStarted && shouldBeTracking && !isLightweight && !explicitStart
+
+        if (action == ACTION_RESUME_TRACKING && !shouldBeTracking) {
+            AppLogger.d(TAG, "Ignoring recovery because tracking is off")
+            TrackingWatchdogScheduler.clearPendingRestart()
+            // This non-null intent came through startForegroundService and must satisfy its
+            // promotion deadline even though tracking was disabled while it was queued.
+            promoteToForeground(notificationHelper.buildRestoringNotification(startedAtMs), trackingRequested = false)
+            stopSelfResult(startId)
+            return START_NOT_STICKY
+        }
+
+        // Alarm and worker requests can arrive alongside Android's own sticky restart. Bridge
+        // requests without a reason may reload settings, even on a running service.
+        if (isStarted && (intent == null || action == ACTION_RESUME_TRACKING && resumeReason != null)) {
+            TrackingWatchdogScheduler.clearPendingRestart()
+            return START_STICKY
+        }
 
         AppLogger.d(
             TAG,
@@ -339,7 +372,19 @@ class LocationForegroundService : Service() {
         )
 
         if (explicitStart) dbHelper.saveSetting(SettingsKeys.TRACKING_ENABLED, "true")
-        if (!isLightweight && (shouldBeTracking || explicitStart)) TrackingWatchdogScheduler.schedule(this)
+        val trackingRequested = shouldBeTracking || explicitStart
+
+        // A sticky start has no configuration extras. Promote before loading settings, opening
+        // the keystore or restoring profile/geofence state, then refresh with the actual status.
+        if (restoring) {
+            if (!promoteToForeground(notificationHelper.buildRestoringNotification(startedAtMs), trackingRequested, restoring = true)) {
+                return START_NOT_STICKY
+            }
+            recoveryStartedAtNanos.set(SystemClock.elapsedRealtimeNanos().coerceAtLeast(1L))
+            val reason = resumeReason ?: if (intent == null) "Android START_STICKY" else "tracking resume"
+            AppLogger.i(TAG, "Tracking recovery started ($reason), waiting for a fresh saved location")
+        }
+        if (!isLightweight && trackingRequested) scheduleWatchdogs()
 
         // Skip config reload for lightweight actions, but if the service was
         // killed and restarted by one, load from DB so SyncManager has an endpoint.
@@ -385,33 +430,9 @@ class LocationForegroundService : Service() {
             }
         }
 
-        // Must call startForeground within 5s
-        notificationManager.cancel(NotificationHelper.STOPPED_NOTIFICATION_ID)
-        try {
-            ServiceCompat.startForeground(
-                this,
-                NotificationHelper.NOTIFICATION_ID,
-                notificationHelper.buildForegroundNotification(statusInput()),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-            )
-        } catch (e: Exception) {
-            val locationOff = e is SecurityException && !deviceInfoHelper.isLocationEnabled()
-            AppLogger.e(TAG, "Cannot start foreground service (${if (locationOff) "location services are off" else deniedStartCause(e)})", e)
-            if (locationOff && (shouldBeTracking || explicitStart)) {
-                // Nothing wakes a dead app when Location comes back on.
-                TrackingWatchdogScheduler.scheduleLocationOffRetry(this)
-                notificationManager.notify(
-                    NotificationHelper.STOPPED_NOTIFICATION_ID,
-                    notificationHelper.buildStoppedNotification(NotificationHelper.StopReason.LOCATION_OFF, unexpected = true)
-                )
-            }
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
-        if (action == ACTION_RESUME_TRACKING && !shouldBeTracking) {
-            AppLogger.d(TAG, "Ignoring recovery because tracking is off")
-            stopSelfResult(startId)
+        if (restoring) {
+            updateNotification()
+        } else if (!promoteToForeground(notificationHelper.buildForegroundNotification(statusInput()), trackingRequested)) {
             return START_NOT_STICKY
         }
 
@@ -433,8 +454,9 @@ class LocationForegroundService : Service() {
         }
 
         isStarted = true
+        TrackingWatchdogScheduler.clearPendingRestart()
         if (action == ACTION_RESUME_TRACKING) {
-            intent?.getStringExtra(EXTRA_RESUME_REASON)?.let(LocationServiceModule::sendTrackingStartedEvent)
+            resumeReason?.let(LocationServiceModule::sendTrackingStartedEvent)
         }
 
         when (action) {
@@ -453,7 +475,47 @@ class LocationForegroundService : Service() {
             else -> handleStart()
         }
 
+        if (!isLightweight && trackingRequested) {
+            serviceScope?.launch { BackgroundLocationBackup.register(this@LocationForegroundService) }
+        }
         return START_STICKY
+    }
+
+    private fun scheduleWatchdogs() {
+        TrackingWatchdogScheduler.schedule(this)
+        TrackingWatchdogScheduler.ensurePeriodic(this)
+    }
+
+    private fun promoteToForeground(notification: Notification, trackingRequested: Boolean, restoring: Boolean = false): Boolean {
+        try {
+            ServiceCompat.startForeground(
+                this,
+                NotificationHelper.NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+            )
+        } catch (e: Exception) {
+            val locationOff = e is SecurityException && !deviceInfoHelper.isLocationEnabled()
+            AppLogger.e(TAG, "Cannot start foreground service (${if (locationOff) "location services are off" else deniedStartCause(e)})", e)
+            if (trackingRequested) {
+                if (restoring) scheduleWatchdogs()
+                if (locationOff) {
+                    // Nothing wakes a dead app when Location comes back on.
+                    TrackingWatchdogScheduler.scheduleLocationOffRetry(this)
+                    notificationManager.notify(
+                        NotificationHelper.STOPPED_NOTIFICATION_ID,
+                        notificationHelper.buildStoppedNotification(NotificationHelper.StopReason.LOCATION_OFF, unexpected = true)
+                    )
+                } else if (e is SecurityException || e.javaClass.simpleName == "ForegroundServiceStartNotAllowedException") {
+                    TrackingWatchdogRecovery.notifyStartBlocked(this)
+                }
+            }
+            TrackingWatchdogScheduler.clearPendingRestart()
+            stopSelf()
+            return false
+        }
+        notificationManager.cancel(NotificationHelper.STOPPED_NOTIFICATION_ID)
+        return true
     }
 
     private fun handleRefreshNotification() {
@@ -1129,18 +1191,21 @@ class LocationForegroundService : Service() {
 
         serviceScope?.launch {
             anchorJob?.join()
-            val locationId = dbHelper.saveLocation(
-                latitude = location.latitude,
-                longitude = location.longitude,
-                accuracy = location.accuracy.toDouble(),
-                altitude = if (location.hasAltitude()) location.altitude.toInt() else null,
-                speed = if (location.hasSpeed()) location.speed.toDouble() else null,
-                bearing = if (location.hasBearing()) location.bearing.toDouble() else 0.0,
-                battery = battery,
-                battery_status = batteryStatus,
-                timestamp = timestampSec,
-                endpoint = config.endpoint
-            )
+            val locationId = dbHelper.saveTrackingLocation(location, battery, batteryStatus, config.endpoint)
+            if (locationId == null) {
+                if (transitions.isNotEmpty() && dbHelper.getSetting(SettingsKeys.TRACKING_ENABLED, "false") == "true") {
+                    sendTransitions(transitions, location, inRegions, battery, batteryStatus)
+                }
+                return@launch
+            }
+
+            val fixNanos = location.elapsedRealtimeNanos
+            foregroundFixWindowNanos = maxOf(MIN_FOREGROUND_FIX_WINDOW_NANOS, TimeUnit.MILLISECONDS.toNanos(config.interval))
+            lastSavedForegroundFixNanos.accumulateAndGet(fixNanos, ::maxOf)
+            val startedAt = recoveryStartedAtNanos.get()
+            if (startedAt != 0L && fixNanos >= startedAt && recoveryStartedAtNanos.compareAndSet(startedAt, 0L)) {
+                AppLogger.i(TAG, "Tracking recovery confirmed: first fresh location saved to local database")
+            }
 
             LocationServiceModule.sendLocationEvent(location, battery, batteryStatus)
 
@@ -1640,6 +1705,7 @@ class LocationForegroundService : Service() {
         dbHelper.saveSetting(SettingsKeys.STOPPED_BY_BATTERY, if (stoppedByBattery) "true" else "false")
         if (stoppedByBattery) BatteryRecoveryScheduler.schedule(this)
         TrackingWatchdogScheduler.cancel(this)
+        BackgroundLocationBackup.unregister(this)
         dbHelper.saveSetting(SettingsKeys.PAUSE_ZONE_NAME, "")
         dbHelper.saveSetting(SettingsKeys.PAUSE_ZONE_WIFI_ACTIVE, "false")
         dbHelper.saveSetting(SettingsKeys.PAUSE_ZONE_MOTIONLESS_ACTIVE, "false")
@@ -1835,6 +1901,7 @@ class LocationForegroundService : Service() {
     }
 
     private fun loadConfigFromIntent(intent: Intent?) {
+        if (!::secureStorage.isInitialized) secureStorage = SecureStorageHelper.getInstance(this)
         val loaded = if (intent != null) {
             ServiceConfig.fromIntent(intent, dbHelper)
         } else {

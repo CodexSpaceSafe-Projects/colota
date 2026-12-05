@@ -5,6 +5,7 @@
 
 package com.Colota.bridge
 
+import android.app.NotificationManager
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
@@ -15,6 +16,7 @@ import android.location.Location
 import com.Colota.data.DatabaseHelper
 import com.Colota.data.GeofenceHelper
 import com.Colota.data.ProfileHelper
+import com.Colota.location.BackgroundLocationBackup
 import com.Colota.service.LocationForegroundService
 import com.Colota.service.TrackingWatchdogScheduler
 import com.Colota.util.AppLogger
@@ -69,6 +71,7 @@ class LocationServiceModuleTest {
 
         // NetworkMonitor casts this in a field initialiser, and a relaxed mock hands back an Object.
         every { mockContext.getSystemService(Context.CONNECTIVITY_SERVICE) } returns mockk<ConnectivityManager>(relaxed = true)
+        every { mockContext.getSystemService(NotificationManager::class.java) } returns mockk(relaxed = true)
 
         mockkObject(DatabaseHelper.Companion)
         // The module builds one in a field initialiser, and it opens an encrypted keystore a plain
@@ -83,6 +86,9 @@ class LocationServiceModuleTest {
         mockkObject(TrackingWatchdogScheduler)
         every { TrackingWatchdogScheduler.cancel(any()) } just Runs
         every { TrackingWatchdogScheduler.schedule(any()) } just Runs
+        mockkObject(BackgroundLocationBackup)
+        every { BackgroundLocationBackup.register(any()) } just Runs
+        every { BackgroundLocationBackup.unregister(any()) } just Runs
 
         setCompanionField("reactContextRef", WeakReference(mockContext))
         setCompanionField("isAppInForeground", true)
@@ -98,6 +104,7 @@ class LocationServiceModuleTest {
         unmockkObject(SecureStorageHelper.Companion)
         unmockkObject(LocationForegroundService.Companion)
         unmockkObject(TrackingWatchdogScheduler)
+        unmockkObject(BackgroundLocationBackup)
         setCompanionField("reactContextRef", WeakReference<ReactApplicationContext>(null))
         setCompanionField("isAppInForeground", true)
         setCompanionField("activeProfileName", null)
@@ -434,13 +441,14 @@ class LocationServiceModuleTest {
     @Test
     fun `onHostResume sets foreground true and registers receiver`() {
         setCompanionField("isAppInForeground", false)
-        val module = spyk(createModule())
+        val module = spyk(LocationServiceModule(mockContext))
         every { module.registerChargingReceiver() } just Runs
 
         module.onHostResume()
 
         assertTrue(getCompanionField("isAppInForeground") as Boolean)
         verify { module.registerChargingReceiver() }
+        verify(timeout = 1_000) { BackgroundLocationBackup.register(mockContext) }
     }
 
     @Test
@@ -747,6 +755,8 @@ class LocationServiceModuleTest {
 
             verifyOrder {
                 dbHelper.saveSetting("tracking_enabled", "false")
+                TrackingWatchdogScheduler.cancel(mockContext)
+                BackgroundLocationBackup.unregister(mockContext)
                 mockContext.stopService(any())
             }
         } finally {

@@ -12,9 +12,11 @@ import android.content.Intent
 import com.Colota.data.DatabaseHelper
 import com.Colota.data.SettingsKeys
 import com.Colota.export.AutoExportScheduler
+import com.Colota.location.BackgroundLocationBackup
 import com.Colota.service.BatteryRecoveryScheduler
 import com.Colota.service.LocationForegroundService
 import com.Colota.service.NotificationHelper
+import com.Colota.service.TrackingWatchdogRecovery
 import com.Colota.service.TrackingWatchdogScheduler
 import com.Colota.util.AppLogger
 import com.Colota.util.DeviceInfoHelper
@@ -126,7 +128,9 @@ class LocationBootReceiver : BroadcastReceiver() {
                 }
                 return
             }
-            
+
+            TrackingWatchdogScheduler.ensurePeriodic(context)
+            BackgroundLocationBackup.register(context)
             if (LocationForegroundService.isStarted) {
                 AppLogger.d(TAG, "Trigger received ($action) but the service is already running - not restarting")
                 return
@@ -142,9 +146,11 @@ class LocationBootReceiver : BroadcastReceiver() {
             
         } catch (e: SecurityException) {
             AppLogger.e(TAG, "Permission denied when starting service", e)
+            TrackingWatchdogRecovery.notifyStartBlocked(context, TAG)
         } catch (e: IllegalStateException) {
             // ForegroundServiceStartNotAllowedException on Android 12+
             AppLogger.e(TAG, "Cannot start foreground service from background", e)
+            TrackingWatchdogRecovery.notifyStartBlocked(context, TAG)
         } catch (e: Exception) {
             AppLogger.e(TAG, "Error restarting service on boot", e)
         }

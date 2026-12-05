@@ -8,6 +8,7 @@ package com.Colota.data
 import android.content.ContentValues
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteException
+import android.location.Location
 import androidx.test.core.app.ApplicationProvider
 import org.junit.After
 import org.junit.Assert.*
@@ -18,6 +19,9 @@ import org.robolectric.RobolectricTestRunner
 import com.Colota.util.AppLogger
 import io.mockk.*
 import java.io.File
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * SQLite integration tests for DatabaseHelper using Robolectric.
@@ -480,6 +484,89 @@ class DatabaseHelperSQLiteTest {
             assertTrue(cursor.isNull(0))
             assertTrue(cursor.isNull(1))
             assertTrue(cursor.isNull(2))
+        }
+    }
+
+    @Test
+    fun `simultaneous backup and foreground fixes use one row with the original fix time`() {
+        db.saveSetting(SettingsKeys.TRACKING_ENABLED, "true")
+        val session = db.getOrCreateTrackingSession()
+        val fix = Location("fused").apply {
+            latitude = 52.520000084590496
+            longitude = 13.405000128598139
+            accuracy = 10.5f
+            time = 1700000000999L
+        }
+        val executor = Executors.newFixedThreadPool(2)
+        val rows = try {
+            executor.invokeAll(listOf(
+                Callable { db.saveTrackingLocation(fix, 85, 2, "https://example.com") },
+                Callable {
+                    db.saveTrackingLocation(fix, 85, 2, "https://example.com", "{}", true, session)
+                },
+            ), 30, TimeUnit.SECONDS).map { it.get() }
+        } finally {
+            executor.shutdownNow()
+        }
+        assertEquals(1, rows.count { it != null })
+        assertTrue(rows.filterNotNull().single() > 0)
+        val row = db.getTableData(DatabaseHelper.TABLE_LOCATIONS, 10, 0).single()
+        assertEquals(1700000000L, row["timestamp"])
+        assertEquals(fix.latitude, row["latitude"])
+        assertEquals(fix.longitude, row["longitude"])
+        assertEquals(10.5, row["accuracy"])
+        assertEquals(0.0, (row.getValue("bearing") as Number).toDouble(), 0.0)
+        assertNull(row["altitude"])
+        assertNull(row["speed"])
+        assertEquals(85L, row["battery"])
+        assertEquals(2L, row["battery_status"])
+        assertEquals("https://example.com", row["endpoint"])
+    }
+
+    @Test
+    fun `a stopped or previous tracking session cannot save backup fixes`() {
+        val fix = Location("fused").apply { time = 1700000000000L }
+        db.saveSetting(SettingsKeys.TRACKING_ENABLED, "true")
+        val oldSession = requireNotNull(db.getOrCreateTrackingSession())
+        db.saveSetting(SettingsKeys.TRACKING_ENABLED, "true")
+        assertEquals(oldSession, db.getTrackingSession())
+        db.saveSetting(SettingsKeys.TRACKING_ENABLED, "false")
+        assertNull(db.getTrackingSession())
+        assertNull(db.getOrCreateTrackingSession())
+        assertNull(db.saveTrackingLocation(fix, 85, 2, ""))
+
+        db.saveSetting(SettingsKeys.TRACKING_ENABLED, "true")
+        val newSession = requireNotNull(db.getOrCreateTrackingSession())
+        assertNotEquals(oldSession, newSession)
+        assertNull(db.saveTrackingLocation(fix, 85, 2, "", "{}", true, oldSession))
+        val id = db.saveTrackingLocation(fix, 85, 2, "", "{}", true, newSession)
+        assertNotNull(id)
+        assertEquals(id, db.getQueuedLocations().single().locationId)
+    }
+
+    @Test
+    fun `older installations can create a session for existing tracking intent`() {
+        db.writableDatabase.execSQL("UPDATE settings SET value = 'true' WHERE key = 'tracking_enabled'")
+        assertNull(db.getTrackingSession())
+        val session = requireNotNull(db.getOrCreateTrackingSession())
+        assertEquals(session, db.getTrackingSession())
+    }
+
+    @Test
+    fun `swapped backup has no tracking intent or session from the source database`() {
+        db.saveSetting(SettingsKeys.TRACKING_ENABLED, "true")
+        db.saveSetting("interval", "30000")
+        assertNotNull(db.getTrackingSession())
+        val candidate = File.createTempFile("tracking-session-backup", ".db").also { it.delete() }
+        try {
+            db.snapshotTo(candidate)
+            DatabaseHelper.replaceLiveDatabase(ApplicationProvider.getApplicationContext(), candidate)
+            db = DatabaseHelper.getInstance(ApplicationProvider.getApplicationContext())
+            assertEquals("false", db.getSetting(SettingsKeys.TRACKING_ENABLED))
+            assertNull(db.getTrackingSession())
+            assertEquals("30000", db.getSetting("interval"))
+        } finally {
+            candidate.delete()
         }
     }
 

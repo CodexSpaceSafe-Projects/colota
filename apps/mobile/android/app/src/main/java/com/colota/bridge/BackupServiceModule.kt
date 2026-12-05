@@ -22,7 +22,9 @@ import com.Colota.data.DatabaseHelper
 import com.Colota.data.SettingsKeys
 import com.Colota.export.AutoExportScheduler
 import com.Colota.export.AutoExportWorker
+import com.Colota.location.BackgroundLocationBackup
 import com.Colota.service.LocationForegroundService
+import com.Colota.service.TrackingWatchdogScheduler
 import com.Colota.triggers.TrackingControl
 import com.Colota.util.AppLogger
 import com.Colota.util.SafPickerCoordinator
@@ -336,6 +338,8 @@ class BackupServiceModule(reactContext: ReactApplicationContext) :
         // here can't leave TRACKING_ENABLED=true with the service stopped, which would
         // resurrect tracking on next boot without the user knowing the restore aborted.
         DatabaseHelper.getInstance(ctx).saveSetting(SettingsKeys.TRACKING_ENABLED, "false")
+        TrackingWatchdogScheduler.cancel(ctx)
+        BackgroundLocationBackup.unregister(ctx)
 
         // Block JS-bridge writers before stopping native writers so the gap can't be back-filled.
         DatabaseHelper.setRestoreInProgress(true)

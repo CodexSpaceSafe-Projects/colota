@@ -1,0 +1,3 @@
+- Restore foreground tracking after an Android service restart. The logs confirm recovery when a fresh location is saved.
+- Add a 15-minute WorkManager watchdog alongside the tracking alarm, with a tap-to-resume notification when Android blocks a background start.
+- Add low-frequency backup location recording to the GMS build. It requires background location permission, respects pause zones, and deduplicates saved points.

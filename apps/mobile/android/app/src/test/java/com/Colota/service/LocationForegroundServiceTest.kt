@@ -13,6 +13,7 @@ import com.Colota.bridge.LocationServiceModule
 import com.Colota.data.DatabaseHelper
 import com.Colota.data.GeofenceHelper
 import com.Colota.data.SettingsKeys
+import com.Colota.location.BackgroundLocationBackup
 import com.Colota.location.LocationAccuracy
 import com.Colota.location.LocationProvider
 import com.Colota.location.LocationUpdateCallback
@@ -31,6 +32,8 @@ import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Tests for LocationForegroundService logic using mock-injected dependencies.
@@ -124,7 +127,14 @@ class LocationForegroundServiceTest {
         every { TrackingWatchdogScheduler.schedule(any()) } just Runs
         every { TrackingWatchdogScheduler.scheduleRecovery(any()) } just Runs
         every { TrackingWatchdogScheduler.scheduleLocationOffRetry(any()) } just Runs
+        every { TrackingWatchdogScheduler.ensurePeriodic(any()) } just Runs
+        every { TrackingWatchdogScheduler.clearPendingRestart() } just Runs
         every { TrackingWatchdogScheduler.cancel(any()) } just Runs
+        mockkObject(TrackingWatchdogRecovery)
+        every { TrackingWatchdogRecovery.notifyStartBlocked(any(), any()) } just Runs
+        mockkObject(BackgroundLocationBackup)
+        every { BackgroundLocationBackup.register(any()) } just Runs
+        every { BackgroundLocationBackup.unregister(any()) } just Runs
         every { GeofenceHeartbeatScheduler.schedule(any(), any()) } just Runs
         every { GeofenceHeartbeatScheduler.cancel(any()) } just Runs
         every { BatteryRecoveryScheduler.schedule(any()) } just Runs
@@ -153,9 +163,14 @@ class LocationForegroundServiceTest {
         unmockkObject(BatteryRecoveryScheduler)
         unmockkObject(GeofenceHeartbeatScheduler)
         unmockkObject(TrackingWatchdogScheduler)
+        unmockkObject(TrackingWatchdogRecovery)
+        unmockkObject(BackgroundLocationBackup)
         unmockkStatic(android.os.Looper::class)
         // A process-wide static: a start in one test would leave it true for the next.
         LocationForegroundService::class.java.getDeclaredField("isStarted").apply { isAccessible = true }.setBoolean(null, false)
+        val savedFixTime = LocationForegroundService::class.java.getDeclaredField("lastSavedForegroundFixNanos")
+            .apply { isAccessible = true }.get(null) as AtomicLong
+        savedFixTime.set(0L)
     }
 
     private fun injectDependencies() {
@@ -244,29 +259,18 @@ class LocationForegroundServiceTest {
     @Test
     fun `handleLocationUpdate saves location to DB and queues sync`() = testScope.runTest {
         val location = mockLocation()
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 42L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 42L
 
         invokeHandleLocationUpdate(location)
 
-        verify { dbHelper.saveLocation(
-            latitude = 52.52,
-            longitude = 13.405,
-            accuracy = 10.0,
-            altitude = 50,
-            speed = 5.0,
-            bearing = 90.0,
-            battery = 80,
-            battery_status = 2,
-            timestamp = any(),
-            endpoint = "https://example.com"
-        ) }
+        verify { dbHelper.saveTrackingLocation(location, 80, 2, "https://example.com") }
         coVerify { syncManager.queueAndSend(42L, any()) }
     }
 
     @Test
     fun `handleLocationUpdate sends location event to JS bridge`() = testScope.runTest {
         val location = mockLocation()
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         invokeHandleLocationUpdate(location)
 
@@ -276,7 +280,7 @@ class LocationForegroundServiceTest {
     @Test
     fun `handleLocationUpdate builds location payload from PayloadBuilder`() = testScope.runTest {
         val location = mockLocation()
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         invokeHandleLocationUpdate(location)
 
@@ -287,7 +291,7 @@ class LocationForegroundServiceTest {
     fun `handleLocationUpdate names the geofences the fix is in when the current geofences are sent`() = testScope.runTest {
         setField("config", ServiceConfig(endpoint = "https://example.com", sendInRegions = true))
         every { geofenceHelper.getEnabledRegions() } returns listOf(GeofenceHelper.Region(1, "Home", 52.52, 13.405, 100.0))
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         invokeHandleLocationUpdate(mockLocation())
 
@@ -300,7 +304,7 @@ class LocationForegroundServiceTest {
         every { geofenceHelper.getEnabledRegions() } returns listOf(GeofenceHelper.Region(1, "Home", 52.52, 13.405, 100.0, createdAt = 1_700_000_000L))
         every { dbHelper.getSetting(SettingsKeys.GEOFENCE_STATE) } returns "{\"1\":false}"
         getField<GeofenceTransitions>("geofenceTransitions").restore()
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
     }
 
     @Test
@@ -342,7 +346,7 @@ class LocationForegroundServiceTest {
 
         invokeHandleLocationUpdate(mockLocation())
 
-        verify(exactly = 0) { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { dbHelper.saveTrackingLocation(any(), any(), any(), any()) }
         coVerify { syncManager.queueTransitions(match { it.single().getString("event") == "enter" }) }
     }
 
@@ -352,7 +356,7 @@ class LocationForegroundServiceTest {
         every { geofenceHelper.getEnabledRegions() } returns listOf(GeofenceHelper.Region(1, "Home", 52.52, 13.405, 100.0))
         every { dbHelper.getSetting(SettingsKeys.GEOFENCE_STATE) } returns "{\"1\":true}"
         getField<GeofenceTransitions>("geofenceTransitions").restore()
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
         val now = System.currentTimeMillis()
         val firstOutside = mockLocation(lat = 52.6, time = now - 30_000)
 
@@ -367,7 +371,7 @@ class LocationForegroundServiceTest {
     @Test
     fun `handleLocationUpdate leaves geofences out of a GET request, which has no shape for them`() = testScope.runTest {
         setField("config", ServiceConfig(endpoint = "https://example.com", sendInRegions = true, httpMethod = "GET"))
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         invokeHandleLocationUpdate(mockLocation())
 
@@ -381,18 +385,18 @@ class LocationForegroundServiceTest {
 
         invokeHandleLocationUpdate(location)
 
-        verify(exactly = 0) { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { dbHelper.saveTrackingLocation(any(), any(), any(), any()) }
         coVerify(exactly = 0) { syncManager.queueAndSend(any(), any()) }
     }
 
     @Test
     fun `handleLocationUpdate passes location at exactly threshold`() = testScope.runTest {
         val location = mockLocation(accuracy = 50f)
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         invokeHandleLocationUpdate(location)
 
-        verify { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        verify { dbHelper.saveTrackingLocation(any(), any(), any(), any()) }
     }
 
     @Test
@@ -403,17 +407,17 @@ class LocationForegroundServiceTest {
             accuracyThreshold = 50f
         ))
         val location = mockLocation(accuracy = 500f)
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         invokeHandleLocationUpdate(location)
 
-        verify { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        verify { dbHelper.saveTrackingLocation(any(), any(), any(), any()) }
     }
 
     @Test
     fun `handleLocationUpdate feeds location to profile manager after accuracy filter`() = testScope.runTest {
         val location = mockLocation(accuracy = 10f)
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         invokeHandleLocationUpdate(location)
 
@@ -432,11 +436,11 @@ class LocationForegroundServiceTest {
     @Test
     fun `an active profile's looser accuracy threshold records fixes the global filter drops, hidden from the profile rules`() = testScope.runTest {
         setField("profileAccuracyThreshold", 200f)
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         invokeHandleLocationUpdate(mockLocation(accuracy = 75f))
 
-        verify { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        verify { dbHelper.saveTrackingLocation(any(), any(), any(), any()) }
         verify(exactly = 0) { profileManager.onLocationUpdate(any()) }
     }
 
@@ -447,7 +451,7 @@ class LocationForegroundServiceTest {
 
         invokeHandleLocationUpdate(location)
 
-        verify(exactly = 0) { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { dbHelper.saveTrackingLocation(any(), any(), any(), any()) }
         verify { profileManager.onLocationUpdate(location) }
     }
 
@@ -463,14 +467,14 @@ class LocationForegroundServiceTest {
 
         invokeHandleLocationUpdate(location)
 
-        verify(exactly = 0) { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { dbHelper.saveTrackingLocation(any(), any(), any(), any()) }
         verify { profileManager.onLocationUpdate(location) }
     }
 
     @Test
     fun `handleLocationUpdate updates lastKnownLocation`() = testScope.runTest {
         val location = mockLocation()
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         invokeHandleLocationUpdate(location)
 
@@ -478,31 +482,13 @@ class LocationForegroundServiceTest {
     }
 
     @Test
-    fun `handleLocationUpdate handles null altitude`() = testScope.runTest {
-        val location = mockLocation(hasAltitude = false)
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
-
-        invokeHandleLocationUpdate(location)
-
-        verify { dbHelper.saveLocation(
-            any(), any(), any(),
-            altitude = null,
-            any(), any(), any(), any(), any(), any()
-        ) }
-    }
-
-    @Test
-    fun `handleLocationUpdate handles null speed when no previous location`() = testScope.runTest {
+    fun `handleLocationUpdate does not infer speed without a previous location`() = testScope.runTest {
         val location = mockLocation(hasSpeed = false)
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         invokeHandleLocationUpdate(location)
 
-        verify { dbHelper.saveLocation(
-            any(), any(), any(), any(),
-            speed = null,
-            any(), any(), any(), any(), any()
-        ) }
+        verify { dbHelper.saveTrackingLocation(location, 80, 2, "https://example.com") }
         verify(exactly = 0) { location.setSpeed(any()) }
     }
 
@@ -520,7 +506,7 @@ class LocationForegroundServiceTest {
         val jump = mockLocation(hasSpeed = true, speed = 0f, time = now)
         invokeHandleLocationUpdate(jump)
 
-        verify(exactly = 0) { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { dbHelper.saveTrackingLocation(any(), any(), any(), any()) }
         // Anchor must stay on prev so the next good fix is judged against a trusted point.
         assertEquals(prev, getField<Location?>("lastKnownLocation"))
     }
@@ -531,12 +517,12 @@ class LocationForegroundServiceTest {
         val now = System.currentTimeMillis()
         val coarse = mockLocation(accuracy = 18_673f, time = now - 10_000, distanceTo = 1_100f)
         setField("lastKnownLocation", coarse)
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         val good = mockLocation(accuracy = 8f, hasSpeed = true, speed = 0f, time = now)
         invokeHandleLocationUpdate(good)
 
-        verify(exactly = 1) { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        verify(exactly = 1) { dbHelper.saveTrackingLocation(any(), any(), any(), any()) }
         assertEquals(good, getField<Location?>("lastKnownLocation"))
     }
 
@@ -546,12 +532,12 @@ class LocationForegroundServiceTest {
         val now = System.currentTimeMillis()
         val prev = mockLocation(time = now - 5_000, distanceTo = 1250f)  // 1250m in 5s = 250 m/s
         setField("lastKnownLocation", prev)
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         val cruise = mockLocation(hasSpeed = true, speed = 250f, time = now)
         invokeHandleLocationUpdate(cruise)
 
-        verify { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        verify { dbHelper.saveTrackingLocation(any(), any(), any(), any()) }
     }
 
     @Test
@@ -559,12 +545,12 @@ class LocationForegroundServiceTest {
         val now = System.currentTimeMillis()
         val prev = mockLocation(time = now - 2_000, distanceTo = 60f)  // 60m in 2s = 30 m/s
         setField("lastKnownLocation", prev)
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         val driving = mockLocation(hasSpeed = true, speed = 30f, time = now)
         invokeHandleLocationUpdate(driving)
 
-        verify { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        verify { dbHelper.saveTrackingLocation(any(), any(), any(), any()) }
     }
 
     @Test
@@ -573,12 +559,12 @@ class LocationForegroundServiceTest {
         val now = System.currentTimeMillis()
         val prev = mockLocation(time = now - 10_000, distanceTo = 5f)
         setField("lastKnownLocation", prev)
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         val jitter = mockLocation(hasSpeed = true, speed = 0f, time = now)
         invokeHandleLocationUpdate(jitter)
 
-        verify { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        verify { dbHelper.saveTrackingLocation(any(), any(), any(), any()) }
     }
 
     @Test
@@ -588,12 +574,12 @@ class LocationForegroundServiceTest {
         val now = System.currentTimeMillis()
         val prev = mockLocation(time = now - 600_000, distanceTo = 50_000f)
         setField("lastKnownLocation", prev)
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         val resume = mockLocation(hasSpeed = true, speed = 0f, time = now)
         invokeHandleLocationUpdate(resume)
 
-        verify { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        verify { dbHelper.saveTrackingLocation(any(), any(), any(), any()) }
     }
 
     @Test
@@ -603,23 +589,23 @@ class LocationForegroundServiceTest {
         val now = System.currentTimeMillis()
         val prev = mockLocation(time = now - 10_000, distanceTo = 1670f)
         setField("lastKnownLocation", prev)
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         val noSpeed = mockLocation(hasSpeed = false, time = now)
         invokeHandleLocationUpdate(noSpeed)
 
-        verify { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        verify { dbHelper.saveTrackingLocation(any(), any(), any(), any()) }
     }
 
     @Test
     fun `position-jump filter not applied on first fix without previous anchor`() = testScope.runTest {
         // No lastKnownLocation -> nothing to compare against; first fix is always accepted.
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         val firstFix = mockLocation(hasSpeed = true, speed = 0f)
         invokeHandleLocationUpdate(firstFix)
 
-        verify { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        verify { dbHelper.saveTrackingLocation(any(), any(), any(), any()) }
     }
 
     @Test
@@ -633,7 +619,7 @@ class LocationForegroundServiceTest {
         val jump2 = mockLocation(hasSpeed = true, speed = 0f, time = t0 + 20_000)
         invokeHandleLocationUpdate(jump2)
 
-        verify(exactly = 0) { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { dbHelper.saveTrackingLocation(any(), any(), any(), any()) }
         assertEquals(anchor, getField<Location?>("lastKnownLocation"))
     }
 
@@ -642,7 +628,7 @@ class LocationForegroundServiceTest {
     // =========================================================================
 
     private fun verifySaved(times: Int) {
-        verify(exactly = times) { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        verify(exactly = times) { dbHelper.saveTrackingLocation(any(), any(), any(), any()) }
     }
 
     @Test
@@ -671,7 +657,7 @@ class LocationForegroundServiceTest {
 
     @Test
     fun `impossible-travel filter drops a whole spoofed run and accepts the return home`() = testScope.runTest {
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
         val t0 = System.currentTimeMillis()
         val home = mockLocation(lat = 49.00, lon = 32.00, accuracy = 14f, time = t0)
         setField("lastKnownLocation", home)
@@ -714,7 +700,7 @@ class LocationForegroundServiceTest {
     @Test
     fun `impossible-travel filter keeps a long-haul flight after a long gap`() = testScope.runTest {
         // 12,000 km in 10 h (333 m/s average, incl. tailwind) - the first fix on landing must be kept.
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
         val now = System.currentTimeMillis()
         val departure = mockLocation(time = now - 36_000_000, distanceTo = 12_000_000f)
         setField("lastKnownLocation", departure)
@@ -728,7 +714,7 @@ class LocationForegroundServiceTest {
     fun `impossible-travel filter allows for both fixes' accuracy`() = testScope.runTest {
         // 2 km in 1s is impossible between precise fixes, but the anchor only claims +-3 km
         // (e.g. a cell-based probe fix), so a precise fix after it is kept.
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
         val now = System.currentTimeMillis()
         val prev = mockLocation(accuracy = 3_000f, time = now - 1_000, distanceTo = 2_000f)
         setField("lastKnownLocation", prev)
@@ -754,7 +740,7 @@ class LocationForegroundServiceTest {
     fun `impossible-travel filter re-anchors after a long run so a bad anchor can't block tracking`() = testScope.runTest {
         // The anchor itself is the bad fix, so every real fix after it looks impossible. Rejections over
         // 15 min mean the newest fix replaces the anchor rather than dropping hours of real track.
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
         setField("lastKnownLocation", farAnchorAtMinuteZero())
 
         listOf(1, 2, 3, 15).forEach { invokeHandleLocationUpdate(streamedFix(it)) }
@@ -781,7 +767,7 @@ class LocationForegroundServiceTest {
 
     @Test
     fun `a re-anchor fix the profile accuracy filter drops keeps the run, so the next accurate fix re-anchors`() = testScope.runTest {
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
         setField("profileAccuracyThreshold", 20f)
         setField("lastKnownLocation", farAnchorAtMinuteZero())
 
@@ -797,7 +783,7 @@ class LocationForegroundServiceTest {
 
     @Test
     fun `a re-anchor starts a new run, so the next far fix is judged against the new anchor alone`() = testScope.runTest {
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
         setField("lastKnownLocation", farAnchorAtMinuteZero())
         listOf(1, 2, 3).forEach { invokeHandleLocationUpdate(streamedFix(it)) }
         val reanchor = streamedFix(16)
@@ -813,7 +799,7 @@ class LocationForegroundServiceTest {
 
     @Test
     fun `a plausible fix too coarse to record still confirms the anchor and ends the run`() = testScope.runTest {
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
         setField("profileAccuracyThreshold", 20f)
         val anchor = farAnchorAtMinuteZero()
         setField("lastKnownLocation", anchor)
@@ -841,7 +827,7 @@ class LocationForegroundServiceTest {
 
     @Test
     fun `impossible-travel run restarts after a plausible fix`() = testScope.runTest {
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
         val t0 = System.currentTimeMillis()
         val home = mockLocation(time = t0)
         setField("lastKnownLocation", home)
@@ -944,7 +930,7 @@ class LocationForegroundServiceTest {
         setField("lastKnownLocation", prev)
 
         val location = mockLocation(hasSpeed = false, time = now)
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         invokeHandleLocationUpdate(location)
 
@@ -958,7 +944,7 @@ class LocationForegroundServiceTest {
         setField("lastKnownLocation", prev)
 
         val location = mockLocation(hasSpeed = true, speed = 3f, time = now)
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         invokeHandleLocationUpdate(location)
 
@@ -972,7 +958,7 @@ class LocationForegroundServiceTest {
         setField("lastKnownLocation", prev)
 
         val location = mockLocation(hasSpeed = false, time = now)
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         invokeHandleLocationUpdate(location)
 
@@ -986,7 +972,7 @@ class LocationForegroundServiceTest {
         setField("lastKnownLocation", prev)
 
         val location = mockLocation(hasSpeed = false, time = now)
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         invokeHandleLocationUpdate(location)
 
@@ -1001,7 +987,7 @@ class LocationForegroundServiceTest {
         setField("lastKnownLocation", prev)
 
         val location = mockLocation(hasSpeed = false, time = now)
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         invokeHandleLocationUpdate(location)
 
@@ -1015,7 +1001,7 @@ class LocationForegroundServiceTest {
         setField("lastKnownLocation", prev)
 
         val location = mockLocation(hasSpeed = false, time = now)
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         invokeHandleLocationUpdate(location)
 
@@ -1029,7 +1015,7 @@ class LocationForegroundServiceTest {
         setField("lastKnownLocation", prev)
 
         val location = mockLocation(hasSpeed = false, time = now)
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         invokeHandleLocationUpdate(location)
 
@@ -1040,7 +1026,7 @@ class LocationForegroundServiceTest {
     fun `handleLocationUpdate starts entry delay when location enters geofence`() = testScope.runTest {
         every { geofenceHelper.getPauseZone(any()) } returns homeGeofence
         val location = mockLocation()
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         invokeHandleLocationUpdate(location)
 
@@ -1048,7 +1034,7 @@ class LocationForegroundServiceTest {
         assertFalse(getField("insidePauseZone"))
         assertEquals(homeGeofence, getField<GeofenceHelper.Geofence?>("pendingPauseZone"))
         // GPS location is saved during the delay window
-        verify { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        verify { dbHelper.saveTrackingLocation(any(), any(), any(), any()) }
         // Zone event not sent until delay completes
         verify(exactly = 0) { LocationServiceModule.sendPauseZoneEvent(true, any()) }
     }
@@ -1063,7 +1049,7 @@ class LocationForegroundServiceTest {
 
         invokeHandleLocationUpdate(location)
 
-        verify(exactly = 0) { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { dbHelper.saveTrackingLocation(any(), any(), any(), any()) }
         verify { LocationServiceModule.sendLocationEvent(location, any(), any()) }
     }
 
@@ -1074,7 +1060,7 @@ class LocationForegroundServiceTest {
         setField("currentZoneGeofence", homeGeofence)
         every { geofenceHelper.getPauseZone(any()) } returns officeGeofence
         val location = mockLocation()
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         invokeHandleLocationUpdate(location)
 
@@ -1092,28 +1078,26 @@ class LocationForegroundServiceTest {
         every { geofenceHelper.getPauseZone(any()) } returns null
         val location = mockLocation()
         every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 2L
 
         invokeHandleLocationUpdate(location)
 
         assertFalse(getField("insidePauseZone"))
         assertNull(getField<String?>("currentZoneName"))
         verify { LocationServiceModule.sendPauseZoneEvent(false, "Home") }
-        // Anchor point + regular GPS location = 2 saves
-        verify(atLeast = 2) { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        verify { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        verify { dbHelper.saveTrackingLocation(location, 80, 2, "https://example.com") }
     }
 
     @Test
-    fun `handleLocationUpdate converts timestamp to seconds`() = testScope.runTest {
+    fun `handleLocationUpdate passes timestamp seconds to the sync payload`() = testScope.runTest {
         val timeMs = 1700000000000L
         val location = mockLocation(time = timeMs)
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         invokeHandleLocationUpdate(location)
 
-        verify { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(),
-            timestamp = 1700000000L,
-            any()
-        ) }
+        verify { PayloadBuilder.buildLocationPayload(location, 1700000000L, 80, 2, any(), any(), any()) }
     }
 
     // =========================================================================
@@ -1738,7 +1722,7 @@ class LocationForegroundServiceTest {
         invokeHandleLocationUpdate(outlier)
 
         assertTrue("paused zone must not exit on a single hallucinated outlier", getField("insidePauseZone"))
-        verify(exactly = 0) { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { dbHelper.saveTrackingLocation(any(), any(), any(), any()) }
     }
 
     @Test
@@ -1762,7 +1746,7 @@ class LocationForegroundServiceTest {
         // 30m step (< 50m min-distance) just outside the radius, no chip speed -> jump filter N/A.
         val departing = mockLocation(lat = 52.49, lon = 13.39, hasSpeed = false, time = 1_020_000L)
         every { geofenceHelper.getPauseZone(departing) } returns null
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         invokeHandleLocationUpdate(departing)
 
@@ -1784,13 +1768,13 @@ class LocationForegroundServiceTest {
         invokeHandleLocationUpdate(mockLocation(lat = 52.00004, lon = 13.0, time = 1_020_000L))
 
         verify { notificationHelper.update(match { it.hasFix && it.lastFixMs == 1_020_000L }, false) }
-        verify(exactly = 0) { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { dbHelper.saveTrackingLocation(any(), any(), any(), any()) }
     }
 
     @Test
     fun `the first accepted fix flips Searching for GPS to Tracking after the save`() = testScope.runTest {
         setField("lastKnownLocation", null)
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         invokeHandleLocationUpdate(mockLocation())
 
@@ -2213,7 +2197,7 @@ class LocationForegroundServiceTest {
         setField("entryDelayJob", mockJob)
         every { geofenceHelper.getPauseZone(any()) } returns null
         val location = mockLocation()
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         invokeHandleLocationUpdate(location)
 
@@ -2234,11 +2218,11 @@ class LocationForegroundServiceTest {
         setField("pendingPauseZone", homeGeofence)
         every { geofenceHelper.getPauseZone(any()) } returns homeGeofence
         val location = mockLocation(distanceTo = 10f)
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         invokeHandleLocationUpdate(location)
 
-        verify { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        verify { dbHelper.saveTrackingLocation(any(), any(), any(), any()) }
     }
 
     // =========================================================================
@@ -2257,15 +2241,15 @@ class LocationForegroundServiceTest {
 
     @Test
     fun `a profile switch carries its accuracy threshold and a switch without one brings the global filter back`() = runServiceTest {
-        every { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns 1L
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
 
         invokeApplyProfileConfig(interval = 2000L, distance = 0f, syncInterval = 0, accuracyThreshold = 200f)
         invokeHandleLocationUpdate(mockLocation(accuracy = 75f))
-        verify(exactly = 1) { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        verify(exactly = 1) { dbHelper.saveTrackingLocation(any(), any(), any(), any()) }
 
         invokeApplyProfileConfig(interval = 5000L, distance = 0f, syncInterval = 0, accuracyThreshold = null)
         invokeHandleLocationUpdate(mockLocation(lat = 52.53, accuracy = 75f))
-        verify(exactly = 1) { dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        verify(exactly = 1) { dbHelper.saveTrackingLocation(any(), any(), any(), any()) }
     }
 
     @Test
@@ -2693,7 +2677,7 @@ class LocationForegroundServiceTest {
         // A dead instance can't persist anything, so it must let go instead of holding GNSS open.
         verify { locationProvider.removeLocationUpdates(registered.captured) }
         verify(exactly = 0) {
-            dbHelper.saveLocation(any(), any(), any(), any(), any(), any(), any(), any(), any(), any())
+            dbHelper.saveTrackingLocation(any(), any(), any(), any())
         }
     }
 
@@ -4205,6 +4189,8 @@ class LocationForegroundServiceTest {
         setField("config", null)
         every { dbHelper.getAllSettings() } returns mapOf(SettingsKeys.TRACKING_ENABLED to "true")
         every { notificationHelper.buildForegroundNotification(any()) } returns mockk(relaxed = true)
+        every { notificationHelper.buildRestoringNotification(any()) } returns mockk(relaxed = true)
+        every { service.startForeground(any<Int>(), any()) } returns Unit
         every { service.startForeground(any<Int>(), any(), any<Int>()) } returns Unit
     }
 
@@ -4223,6 +4209,111 @@ class LocationForegroundServiceTest {
         every { this@mockk.action } returns action
         every { getStringExtra(any()) } returns null
         every { extras } returns null
+    }
+
+    @Test
+    fun `sticky restart with tracking off stops before promoting or registering GPS`() = runServiceTest {
+        makeCold()
+        trackingOff()
+
+        val result = service.onStartCommand(null, 0, 1)
+
+        assertEquals(android.app.Service.START_NOT_STICKY, result)
+        verify { service.stopSelf() }
+        verify(exactly = 0) { notificationHelper.buildRestoringNotification(any()) }
+        verify(exactly = 0) { locationProvider.requestLocationUpdates(any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { BackgroundLocationBackup.register(any()) }
+        verify(exactly = 0) { TrackingWatchdogScheduler.ensurePeriodic(any()) }
+    }
+
+    @Test
+    fun `sticky restart promotes before loading config and registering GPS`() = runServiceTest {
+        makeCold()
+        val restoringNotification = mockk<android.app.Notification>(relaxed = true)
+        every { notificationHelper.buildRestoringNotification(any()) } returns restoringNotification
+
+        val result = service.onStartCommand(null, 0, 1)
+        runCurrent()
+
+        assertEquals(android.app.Service.START_STICKY, result)
+        verifyOrder {
+            service.startForeground(NotificationHelper.NOTIFICATION_ID, restoringNotification)
+            profileManager.defaultInterval = any()
+            locationProvider.requestLocationUpdates(any(), any(), any(), any(), any())
+        }
+        verify { TrackingWatchdogScheduler.ensurePeriodic(service) }
+        verify { BackgroundLocationBackup.register(service) }
+    }
+
+    @Test
+    fun `sticky recovery is confirmed once by a successfully saved new fix`() = runServiceTest {
+        makeCold()
+        val registered = slot<LocationUpdateCallback>()
+        every { locationProvider.requestLocationUpdates(any(), any(), any(), any(), capture(registered)) } just Runs
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returnsMany listOf(1L, null, 2L, 3L)
+        val confirmation = "Tracking recovery confirmed: first fresh location saved to local database"
+        mockkStatic(SystemClock::class)
+        try {
+            every { SystemClock.elapsedRealtimeNanos() } returns 2_000_000_000L
+            service.onStartCommand(null, 0, 1)
+            runCurrent()
+
+            val cachedFix = mockLocation(time = 1_000L, elapsedNanos = 1_000_000_000L)
+            val duplicateFix = mockLocation(time = 3_000L, elapsedNanos = 3_000_000_000L)
+            registered.captured.onLocationUpdate(cachedFix)
+            registered.captured.onLocationUpdate(duplicateFix)
+            runCurrent()
+            verify(exactly = 0) { AppLogger.i(any(), confirmation) }
+
+            val newFix = mockLocation(time = 4_000L, elapsedNanos = 4_000_000_000L)
+            registered.captured.onLocationUpdate(newFix)
+            registered.captured.onLocationUpdate(mockLocation(time = 5_000L, elapsedNanos = 5_000_000_000L))
+            runCurrent()
+
+            verifyOrder {
+                dbHelper.saveTrackingLocation(newFix, 80, 2, any())
+                AppLogger.i(any(), confirmation)
+            }
+            verify(exactly = 1) { AppLogger.i(any(), confirmation) }
+        } finally {
+            unmockkStatic(SystemClock::class)
+        }
+    }
+
+    @Test
+    fun `an alarm arriving after sticky recovery leaves the existing GPS subscription in place`() = runServiceTest {
+        makeCold()
+        val alarm = intentFor(LocationForegroundService.ACTION_RESUME_TRACKING)
+        every { alarm.getStringExtra(any()) } returns "Restarted by watchdog"
+
+        service.onStartCommand(null, 0, 1)
+        runCurrent()
+        val result = service.onStartCommand(alarm, 0, 2)
+        runCurrent()
+
+        assertEquals(android.app.Service.START_STICKY, result)
+        verify(exactly = 1) { locationProvider.requestLocationUpdates(any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { locationProvider.removeLocationUpdates(any()) }
+    }
+
+    @Test
+    fun `backup yields for the configured foreground interval and can still fill older gaps`() = runServiceTest {
+        makeCold()
+        every { profileManager.activeConfig() } returns null
+        every { dbHelper.getAllSettings() } returns mapOf(
+            SettingsKeys.TRACKING_ENABLED to "true",
+            "interval" to TimeUnit.MINUTES.toMillis(5).toString()
+        )
+        every { dbHelper.saveTrackingLocation(any(), any(), any(), any()) } returns 1L
+        service.onStartCommand(null, 0, 1)
+        runCurrent()
+
+        invokeHandleLocationUpdate(mockLocation(elapsedNanos = TimeUnit.MINUTES.toNanos(10)))
+        runCurrent()
+
+        assertTrue(LocationForegroundService.isForegroundRecording(mockLocation(elapsedNanos = TimeUnit.MINUTES.toNanos(13))))
+        assertFalse(LocationForegroundService.isForegroundRecording(mockLocation(elapsedNanos = TimeUnit.MINUTES.toNanos(9))))
+        assertFalse(LocationForegroundService.isForegroundRecording(mockLocation(elapsedNanos = TimeUnit.MINUTES.toNanos(16))))
     }
 
     @Test
@@ -4270,6 +4361,7 @@ class LocationForegroundServiceTest {
         invokeOnDestroy()
 
         verify { TrackingWatchdogScheduler.scheduleRecovery(service) }
+        verify(exactly = 0) { BackgroundLocationBackup.unregister(any()) }
     }
 
     @Test
@@ -4417,16 +4509,15 @@ class LocationForegroundServiceTest {
         verify { service.stopSelf() }
     }
 
-    /** Other refusals are not the user's to fix, so only the watchdog handles them. */
     @Test
-    fun `a start refused with location services on posts no notification`() = runServiceTest {
+    fun `a start refused with location services on prompts the user to resume`() = runServiceTest {
         makeCold()
         refuseStartForeground()
 
         service.onStartCommand(intentFor(null), 0, 1)
         advanceUntilIdle()
 
-        verify(exactly = 0) { androidNotificationManager.notify(NotificationHelper.STOPPED_NOTIFICATION_ID, any()) }
+        verify { TrackingWatchdogRecovery.notifyStartBlocked(service) }
         verify { TrackingWatchdogScheduler.schedule(any()) }
         verify(exactly = 0) { TrackingWatchdogScheduler.scheduleLocationOffRetry(any()) }
         verify { service.stopSelf() }

@@ -11,9 +11,11 @@ import com.Colota.util.AppLogger
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import android.location.Location
 import android.os.Build
 import java.time.LocalDate
 import java.time.ZoneId
+import java.util.UUID
 import org.json.JSONObject
 
 /**
@@ -50,6 +52,7 @@ class DatabaseHelper private constructor(context: Context) :
         )
 
         private const val TAG = "LocationDB"
+        private const val TRACKING_SESSION_KEY = "background_location_session"
 
         private const val CREATE_PROFILES_TABLE = """
             CREATE TABLE IF NOT EXISTS $TABLE_PROFILES (
@@ -109,6 +112,18 @@ class DatabaseHelper private constructor(context: Context) :
 
         @JvmStatic
         fun replaceLiveDatabase(context: Context, newDb: java.io.File) {
+            // Clear runtime intent on the candidate before exposing it to receivers or workers.
+            SQLiteDatabase.openDatabase(newDb.absolutePath, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+                db.rawQuery("PRAGMA journal_mode=DELETE", null).use { it.moveToFirst() }
+                db.beginTransaction()
+                try {
+                    putSetting(db, SettingsKeys.TRACKING_ENABLED, "false")
+                    db.delete(TABLE_SETTINGS, "key = ?", arrayOf(TRACKING_SESSION_KEY))
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
+                }
+            }
             synchronized(this) {
                 INSTANCE?.close()
                 INSTANCE = null
@@ -123,6 +138,14 @@ class DatabaseHelper private constructor(context: Context) :
                     INSTANCE = it
                 }
             }
+        }
+
+        private fun putSetting(db: SQLiteDatabase, key: String, value: String) {
+            val values = ContentValues().apply {
+                put("key", key)
+                put("value", value)
+            }
+            db.insertWithOnConflict(TABLE_SETTINGS, null, values, SQLiteDatabase.CONFLICT_REPLACE)
         }
     }
 
@@ -387,15 +410,76 @@ class DatabaseHelper private constructor(context: Context) :
         return writableDatabase.insert(TABLE_LOCATIONS, null, values)
     }
 
+    /** A fix from either live stream; only a newly committed row returns an ID. */
+    fun saveTrackingLocation(
+        location: Location,
+        battery: Int,
+        batteryStatus: Int,
+        endpoint: String,
+        queuedPayload: String? = null,
+        isBackup: Boolean = false,
+        trackingSession: String? = null,
+        exitingPauseZone: String? = null,
+    ): Long? {
+        if (restoreInProgress) return null
+        val timestamp = location.time / 1000
+        val db = writableDatabase
+        db.beginTransactionNonExclusive()
+        try {
+            if (restoreInProgress || getSetting(SettingsKeys.TRACKING_ENABLED) != "true") return null
+            if (isBackup && !canStoreBackupFix(trackingSession, exitingPauseZone)) return null
+
+            // The timestamp index limits this scan to one second. Compare the stored doubles
+            // directly to avoid precision loss when binding coordinates as decimal strings.
+            db.query(
+                TABLE_LOCATIONS, arrayOf("latitude", "longitude"), "timestamp = ?",
+                arrayOf(timestamp.toString()), null, null, null,
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    if (cursor.getDouble(0) == location.latitude && cursor.getDouble(1) == location.longitude) {
+                        return null
+                    }
+                }
+            }
+
+            val id = saveLocation(
+                latitude = location.latitude,
+                longitude = location.longitude,
+                accuracy = location.accuracy.toDouble(),
+                altitude = if (location.hasAltitude()) location.altitude.toInt() else null,
+                speed = if (location.hasSpeed()) location.speed.toDouble() else null,
+                bearing = if (location.hasBearing()) location.bearing.toDouble() else 0.0,
+                battery = battery,
+                battery_status = batteryStatus,
+                timestamp = timestamp,
+                endpoint = endpoint,
+            )
+            if (id <= 0 || (queuedPayload != null && addToQueue(id, queuedPayload) <= 0)) return null
+            db.setTransactionSuccessful()
+            return id
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun canStoreBackupFix(trackingSession: String?, exitingPauseZone: String?): Boolean {
+        if (trackingSession == null || trackingSession != getTrackingSession()) return false
+        val savedZone = getSetting(SettingsKeys.PAUSE_ZONE_NAME)
+        if (!savedZone.isNullOrBlank() && savedZone != exitingPauseZone) return false
+        return getSetting(SettingsKeys.PAUSE_ZONE_WIFI_ACTIVE) != "true" &&
+            getSetting(SettingsKeys.PAUSE_ZONE_MOTIONLESS_ACTIVE) != "true" &&
+            getSetting(SettingsKeys.STOPPED_BY_BATTERY) != "true"
+    }
+
     /** Returns the most recent location (all locations live in the locations table). */
-    fun getRawMostRecentLocation(): Map<String, Any?>? {
+    fun getRawMostRecentLocation(atOrBeforeTimestamp: Long = Long.MAX_VALUE): Map<String, Any?>? {
         val query = """
             SELECT latitude, longitude, accuracy, timestamp
-            FROM $TABLE_LOCATIONS ORDER BY timestamp DESC LIMIT 1
+            FROM $TABLE_LOCATIONS WHERE timestamp <= ? ORDER BY timestamp DESC, id DESC LIMIT 1
         """.trimIndent()
 
         return try {
-            readableDatabase.rawQuery(query, null).use { cursor ->
+            readableDatabase.rawQuery(query, arrayOf(atOrBeforeTimestamp.toString())).use { cursor ->
                 if (cursor.moveToFirst()) {
                     mapOf(
                         "latitude" to cursor.getDouble(0),
@@ -883,16 +967,47 @@ class DatabaseHelper private constructor(context: Context) :
 
     fun saveSetting(key: String, value: String) {
         requireNotRestoring()
-        val values = ContentValues().apply {
-            put("key", key)
-            put("value", value)
+        val db = writableDatabase
+        if (key != SettingsKeys.TRACKING_ENABLED) {
+            putSetting(db, key, value)
+            return
         }
-        writableDatabase.insertWithOnConflict(
-            TABLE_SETTINGS,
-            null,
-            values,
-            SQLiteDatabase.CONFLICT_REPLACE
-        )
+
+        db.beginTransactionNonExclusive()
+        try {
+            requireNotRestoring()
+            val wasTracking = getSetting(key) == "true"
+            putSetting(db, key, value)
+            if (value == "true") {
+                if (!wasTracking || getTrackingSession() == null) {
+                    putSetting(db, TRACKING_SESSION_KEY, UUID.randomUUID().toString())
+                }
+            } else {
+                db.delete(TABLE_SETTINGS, "key = ?", arrayOf(TRACKING_SESSION_KEY))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun getTrackingSession(): String? = if (restoreInProgress) null else getSetting(TRACKING_SESSION_KEY)
+
+    /** Older installations can be tracking already without a session token. */
+    fun getOrCreateTrackingSession(): String? {
+        if (restoreInProgress) return null
+        val db = writableDatabase
+        db.beginTransactionNonExclusive()
+        try {
+            if (restoreInProgress || getSetting(SettingsKeys.TRACKING_ENABLED) != "true") return null
+            val session = getTrackingSession() ?: UUID.randomUUID().toString().also {
+                putSetting(db, TRACKING_SESSION_KEY, it)
+            }
+            db.setTransactionSuccessful()
+            return session
+        } finally {
+            db.endTransaction()
+        }
     }
 
     fun getSetting(key: String, defaultValue: String? = null): String? {

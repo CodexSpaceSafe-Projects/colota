@@ -10,9 +10,11 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import com.Colota.data.DatabaseHelper
+import com.Colota.location.BackgroundLocationBackup
 import com.Colota.service.BatteryRecoveryScheduler
 import com.Colota.service.LocationForegroundService
 import com.Colota.service.NotificationHelper
+import com.Colota.service.TrackingWatchdogRecovery
 import com.Colota.service.TrackingWatchdogScheduler
 import com.Colota.util.AppLogger
 import com.Colota.util.DeviceInfoHelper
@@ -57,7 +59,12 @@ class LocationBootReceiverTest {
         mockkObject(BatteryRecoveryScheduler)
         every { BatteryRecoveryScheduler.schedule(any()) } just Runs
         mockkObject(TrackingWatchdogScheduler)
+        every { TrackingWatchdogScheduler.ensurePeriodic(any()) } just Runs
         every { TrackingWatchdogScheduler.scheduleRecovery(any()) } just Runs
+        mockkObject(TrackingWatchdogRecovery)
+        every { TrackingWatchdogRecovery.notifyStartBlocked(any(), any()) } just Runs
+        mockkObject(BackgroundLocationBackup)
+        every { BackgroundLocationBackup.register(any()) } just Runs
         mockkConstructor(DeviceInfoHelper::class)
         mockkConstructor(NotificationHelper::class)
         every { anyConstructed<NotificationHelper>().createChannel() } just Runs
@@ -149,6 +156,8 @@ class LocationBootReceiverTest {
         verify(exactly = 0) { mockContext.startService(any()) }
         verify(exactly = 0) { mockContext.startForegroundService(any()) }
         verify(exactly = 0) { TrackingWatchdogScheduler.scheduleRecovery(any()) }
+        verify(exactly = 0) { TrackingWatchdogScheduler.ensurePeriodic(any()) }
+        verify(exactly = 0) { BackgroundLocationBackup.register(any()) }
     }
 
     @Test
@@ -158,6 +167,8 @@ class LocationBootReceiverTest {
         callHandleBootCompleted(mockContext, Intent.ACTION_BOOT_COMPLETED)
 
         verify { mockContext.startForegroundService(any()) }
+        verify { TrackingWatchdogScheduler.ensurePeriodic(mockContext) }
+        verify { BackgroundLocationBackup.register(mockContext) }
     }
 
     @Test
@@ -204,6 +215,7 @@ class LocationBootReceiverTest {
         verifyOrder {
             TrackingWatchdogScheduler.scheduleRecovery(mockContext)
             mockContext.startForegroundService(any())
+            TrackingWatchdogRecovery.notifyStartBlocked(mockContext, any())
         }
     }
 

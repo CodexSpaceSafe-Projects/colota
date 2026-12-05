@@ -152,7 +152,14 @@ class NotificationHelper(
 
     private fun collapsedTitle(state: String): String? = if (headerless) null else state
 
-    private fun collapsedText(state: String, text: String): String = if (headerless) "$state · $text" else text
+    private fun collapsedText(state: String, text: String): String = when {
+        !headerless -> text
+        text.isEmpty() -> state
+        else -> "$state · $text"
+    }
+
+    fun buildRestoringNotification(whenMs: Long): Notification =
+        buildTrackingNotification(Status(str(R.string.status_searching), ""), whenMs)
 
     /** Title is the recording state, text the sending state. */
     fun buildStatus(input: StatusInput, now: Long = System.currentTimeMillis()): Status {

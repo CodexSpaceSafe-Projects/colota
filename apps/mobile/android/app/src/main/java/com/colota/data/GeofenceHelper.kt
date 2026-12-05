@@ -48,8 +48,8 @@ class GeofenceHelper(private val context: Context) {
     fun getGeofenceByName(name: String): Geofence? =
         loadGeofencesFromDB().find { it.name == name }
 
-    fun getPauseZone(location: Location): Geofence? {
-        val match = loadGeofencesFromDB().find {
+    fun getPauseZone(location: Location, throwOnReadError: Boolean = false): Geofence? {
+        val match = loadGeofencesFromDB(throwOnReadError).find {
             isWithinRadius(location.latitude, location.longitude, it.lat, it.lon, it.radius)
         }
         if (match != null) {
@@ -59,7 +59,7 @@ class GeofenceHelper(private val context: Context) {
         return match
     }
 
-    private fun loadGeofencesFromDB(): List<Geofence> {
+    private fun loadGeofencesFromDB(throwOnReadError: Boolean = false): List<Geofence> {
         return try {
             val fences = mutableListOf<Geofence>()
             dbHelper.readableDatabase.query(
@@ -98,6 +98,7 @@ class GeofenceHelper(private val context: Context) {
             }
             fences
         } catch (e: Exception) {
+            if (throwOnReadError) throw e
             AppLogger.e(TAG, "Failed to load geofences from DB", e)
             emptyList()
         }

@@ -7,6 +7,7 @@ package com.Colota.bridge
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.NotificationManager
 import android.bluetooth.BluetoothManager
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -18,9 +19,11 @@ import com.Colota.data.DatabaseHelper
 import com.Colota.data.GeofenceHelper
 import com.Colota.data.ProfileHelper
 import com.Colota.data.getDailyStats
+import com.Colota.location.BackgroundLocationBackup
 import com.Colota.service.LocationForegroundService
 import com.Colota.data.SettingsKeys
 import com.Colota.service.ProfileConstants
+import com.Colota.service.NotificationHelper
 import com.Colota.service.ServiceConfig
 import com.Colota.service.TrackingWatchdogScheduler
 import com.Colota.service.getDoubleOrNull
@@ -254,6 +257,8 @@ class LocationServiceModule(reactContext: ReactApplicationContext) :
         AppLogger.i(TAG, "RN host resumed (app foregrounded)")
         isAppInForeground = true
         registerChargingReceiver()
+        // Background location can have been granted in Settings while tracking was active.
+        moduleScope.launch { BackgroundLocationBackup.register(reactApplicationContext) }
     }
 
     override fun onHostPause() {
@@ -357,6 +362,9 @@ class LocationServiceModule(reactContext: ReactApplicationContext) :
         // intent still true with the service already gone, and restart what they just turned off.
         dbHelper.saveSetting(SettingsKeys.TRACKING_ENABLED, "false")
         TrackingWatchdogScheduler.cancel(reactApplicationContext)
+        BackgroundLocationBackup.unregister(reactApplicationContext)
+        reactApplicationContext.getSystemService(NotificationManager::class.java)
+            ?.cancel(NotificationHelper.STOPPED_NOTIFICATION_ID)
 
         val intent = Intent(reactApplicationContext, LocationForegroundService::class.java)
         reactApplicationContext.stopService(intent)
