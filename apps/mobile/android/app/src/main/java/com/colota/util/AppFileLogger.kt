@@ -14,55 +14,57 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Callable
-import java.util.concurrent.Executors
-import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class AppFileLogger @VisibleForTesting internal constructor(
     private val logDir: File,
-    flushIntervalMs: Long = FLUSH_INTERVAL_MS,
+    private val flushIntervalMs: Long = FLUSH_INTERVAL_MS,
     private val maxFileBytes: Long = MAX_FILE_BYTES
 ) {
     private val timestampFormat = SimpleDateFormat(TIMESTAMP_PATTERN, Locale.US)
 
-    private val writeExecutor = ThreadPoolExecutor(
-        1, 1, 0L, TimeUnit.MILLISECONDS,
-        LinkedBlockingQueue<Runnable>(MAX_QUEUE_SIZE),
-        { r -> Thread(r, "AppFileLogger-write").apply { isDaemon = true } },
-        ThreadPoolExecutor.DiscardPolicy()
-    )
-    private val flushExecutor = Executors.newSingleThreadScheduledExecutor { r ->
-        Thread(r, "AppFileLogger-flush").apply { isDaemon = true }
+    private val writeExecutor = ScheduledThreadPoolExecutor(
+        1, { r -> Thread(r, "AppFileLogger-write").apply { isDaemon = true } },
+        ThreadPoolExecutor.DiscardPolicy(),
+    ).apply {
+        removeOnCancelPolicy = true
     }
+    private val pendingWrites = AtomicInteger()
 
     @Volatile private var enabled = false
 
     private var bufferedWriter: BufferedWriter? = null
+    private var scheduledFlush: ScheduledFuture<*>? = null
 
     /** Approximate byte count of the active file; drives rotation without a stat on every write. */
     private var bytesWritten: Long = 0L
 
-    init {
-        logDir.mkdirs()
-        // Flush on the write thread so bufferedWriter is only ever touched there (no cross-thread race).
-        flushExecutor.scheduleAtFixedRate(
-            { writeExecutor.execute { flushSafely() } }, flushIntervalMs, flushIntervalMs, TimeUnit.MILLISECONDS
-        )
-    }
-
+    @Synchronized
     fun setEnabled(enabled: Boolean) {
+        if (this.enabled == enabled) return
         this.enabled = enabled
-        if (!enabled) writeExecutor.execute {
-            flushSafely()
-            closeWriter()
-        }
+        if (!enabled) writeExecutor.execute { closeWriter() }
     }
 
+    @Synchronized
     fun log(level: String, tag: String, msg: String) {
         if (!enabled) return
+        if (pendingWrites.incrementAndGet() > MAX_QUEUE_SIZE) {
+            pendingWrites.decrementAndGet()
+            return
+        }
         val timestamp = System.currentTimeMillis()
-        writeExecutor.execute { writeEntry(timestamp, level, tag, msg) }
+        writeExecutor.execute {
+            try {
+                writeEntry(timestamp, level, tag, msg)
+            } finally {
+                pendingWrites.decrementAndGet()
+            }
+        }
     }
 
     fun flushNow() {
@@ -115,11 +117,7 @@ class AppFileLogger @VisibleForTesting internal constructor(
 
     @VisibleForTesting
     internal fun shutdown() {
-        flushExecutor.shutdownNow()
-        onWriteThread(Unit) {
-            flushSafely()
-            closeWriter()
-        }
+        onWriteThread(Unit) { closeWriter() }
         writeExecutor.shutdownNow()
     }
 
@@ -130,10 +128,20 @@ class AppFileLogger @VisibleForTesting internal constructor(
             writer.write(line)
             writer.newLine()
             bytesWritten += line.length + 1
-            if (bytesWritten >= maxFileBytes) rotate()
+            if (bytesWritten >= maxFileBytes) rotate() else scheduleFlush()
         } catch (_: IOException) {
             // Cannot recursively log from here.
         }
+    }
+
+    // One timer from the first buffered line; do not extend it as more lines arrive.
+    // All flushes and writes share one executor, and an empty buffer has no recurring task.
+    private fun scheduleFlush() {
+        if (scheduledFlush != null) return
+        scheduledFlush = writeExecutor.schedule({
+            scheduledFlush = null
+            flushSafely()
+        }, flushIntervalMs, TimeUnit.MILLISECONDS)
     }
 
     private fun openWriter(): BufferedWriter {
@@ -157,6 +165,7 @@ class AppFileLogger @VisibleForTesting internal constructor(
     }
 
     private fun closeWriter() {
+        cancelScheduledFlush()
         try {
             bufferedWriter?.close()
         } catch (_: Exception) {
@@ -165,10 +174,16 @@ class AppFileLogger @VisibleForTesting internal constructor(
     }
 
     private fun flushSafely() {
+        cancelScheduledFlush()
         try {
             bufferedWriter?.flush()
         } catch (_: Exception) {
         }
+    }
+
+    private fun cancelScheduledFlush() {
+        scheduledFlush?.cancel(false)
+        scheduledFlush = null
     }
 
     private fun <T> onWriteThread(fallback: T, block: () -> T): T =

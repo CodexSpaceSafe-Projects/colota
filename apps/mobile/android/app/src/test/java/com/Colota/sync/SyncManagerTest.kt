@@ -774,7 +774,39 @@ class SyncManagerTest {
         syncManager.startPeriodicSync()
         advanceTimeBy(5_000)
 
+        verify(exactly = 0) {
+            dbHelper.getQueuedCount()
+            networkMonitor.isNetworkAvailable()
+        }
         coVerify(exactly = 0) { networkManager.sendToEndpoint(any(), any(), any(), any()) }
+        syncManager.stopPeriodicSync()
+    }
+
+    @Test
+    fun `periodic sync waits for an endpoint and then resumes the configured timer`() = scope.runTest {
+        fun setEndpoint(endpoint: String) = syncManager.updateConfig(
+            endpoint = endpoint,
+            syncIntervalSeconds = 1,
+            retryIntervalSeconds = 1,
+            isOfflineMode = false,
+            syncCondition = "any",
+            syncSsid = "",
+            authHeaders = emptyMap(),
+        )
+
+        setEndpoint("")
+        every { dbHelper.getQueuedCount() } returns 5
+        every { networkMonitor.isNetworkAvailable() } returns true
+        syncManager.startPeriodicSync()
+        advanceTimeBy(5_000)
+        verify(exactly = 0) {
+            dbHelper.getQueuedCount()
+            networkMonitor.isNetworkAvailable()
+        }
+
+        setEndpoint("https://example.com")
+        advanceTimeBy(1_500)
+        verify(exactly = 1) { dbHelper.getQueuedLocations(50) }
         syncManager.stopPeriodicSync()
     }
 

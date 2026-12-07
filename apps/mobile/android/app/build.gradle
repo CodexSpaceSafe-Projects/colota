@@ -96,8 +96,8 @@ android {
         resValue "string", "shortcut_target_package", applicationId
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 58
-        versionName "1.22.3"
+        versionCode 59
+        versionName "1.22.4"
         buildConfigField "boolean", "GITHUB_RELEASE_UPDATES", githubReleaseUpdates.toString()
 
         // Strip Build IDs for reproducible builds (IzzyOnDroid/F-Droid)

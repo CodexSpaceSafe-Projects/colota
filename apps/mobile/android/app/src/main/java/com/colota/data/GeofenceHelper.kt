@@ -16,7 +16,7 @@ import com.facebook.react.bridge.WritableArray
 
 class GeofenceHelper(private val context: Context) {
 
-    private val dbHelper by lazy { DatabaseHelper.getInstance(context) }
+    private val dbHelper get() = DatabaseHelper.getInstance(context)
 
     /** Runtime view of an enabled pause-tracking geofence row. */
     data class Geofence(
@@ -41,15 +41,23 @@ class GeofenceHelper(private val context: Context) {
         val createdAt: Long = 0L,
     )
 
+    private data class RuntimeGeofences(
+        val database: DatabaseHelper,
+        val pauseZones: List<Geofence>,
+        val regions: List<Region>,
+    )
+
     companion object {
         private const val TAG = "GeofenceHelper"
+        private val runtimeGeofencesLock = Any()
+        private var cachedRuntimeGeofences: RuntimeGeofences? = null
     }
 
     fun getGeofenceByName(name: String): Geofence? =
-        loadGeofencesFromDB().find { it.name == name }
+        getPauseZones().find { it.name == name }
 
     fun getPauseZone(location: Location, throwOnReadError: Boolean = false): Geofence? {
-        val match = loadGeofencesFromDB(throwOnReadError).find {
+        val match = getPauseZones(throwOnReadError).find {
             isWithinRadius(location.latitude, location.longitude, it.lat, it.lon, it.radius)
         }
         if (match != null) {
@@ -59,58 +67,39 @@ class GeofenceHelper(private val context: Context) {
         return match
     }
 
-    private fun loadGeofencesFromDB(throwOnReadError: Boolean = false): List<Geofence> {
-        return try {
-            val fences = mutableListOf<Geofence>()
-            dbHelper.readableDatabase.query(
-                DatabaseHelper.TABLE_GEOFENCES,
-                arrayOf(
-                    "name", "latitude", "longitude", "radius",
-                    "pause_on_wifi", "pause_on_motionless", "motionless_timeout_minutes",
-                    "heartbeat_enabled", "heartbeat_interval_minutes",
-                ),
-                "enabled = 1 AND pause_tracking = 1",
-                null, null, null, null
-            ).use { cursor ->
-                val nameIdx = cursor.getColumnIndexOrThrow("name")
-                val latIdx = cursor.getColumnIndexOrThrow("latitude")
-                val lonIdx = cursor.getColumnIndexOrThrow("longitude")
-                val radIdx = cursor.getColumnIndexOrThrow("radius")
-                val wifiIdx = cursor.getColumnIndexOrThrow("pause_on_wifi")
-                val motionlessIdx = cursor.getColumnIndexOrThrow("pause_on_motionless")
-                val timeoutIdx = cursor.getColumnIndexOrThrow("motionless_timeout_minutes")
-                val heartbeatIdx = cursor.getColumnIndexOrThrow("heartbeat_enabled")
-                val heartbeatIntervalIdx = cursor.getColumnIndexOrThrow("heartbeat_interval_minutes")
-
-                while (cursor.moveToNext()) {
-                    fences.add(Geofence(
-                        name = cursor.getString(nameIdx),
-                        lat = cursor.getDouble(latIdx),
-                        lon = cursor.getDouble(lonIdx),
-                        radius = cursor.getDouble(radIdx),
-                        pauseOnWifi = cursor.getInt(wifiIdx) == 1,
-                        pauseOnMotionless = cursor.getInt(motionlessIdx) == 1,
-                        motionlessTimeoutMinutes = cursor.getInt(timeoutIdx),
-                        heartbeatEnabled = cursor.getInt(heartbeatIdx) == 1,
-                        heartbeatIntervalMinutes = cursor.getInt(heartbeatIntervalIdx),
-                    ))
-                }
-            }
-            fences
-        } catch (e: Exception) {
-            if (throwOnReadError) throw e
-            AppLogger.e(TAG, "Failed to load geofences from DB", e)
-            emptyList()
-        }
+    private fun getPauseZones(throwOnReadError: Boolean = false): List<Geofence> = try {
+        // A delayed background delivery must fail closed if the database cannot be read.
+        getRuntimeGeofences(readFresh = throwOnReadError).pauseZones
+    } catch (e: Exception) {
+        if (throwOnReadError) throw e
+        AppLogger.e(TAG, "Failed to load geofences from DB", e)
+        emptyList()
     }
 
     /** Every enabled geofence, pausing or not, in id order. Null when the read fails, so a caller keeps its state. */
-    fun getEnabledRegions(): List<Region>? {
-        return try {
+    fun getEnabledRegions(): List<Region>? = try {
+        getRuntimeGeofences().regions
+    } catch (e: Exception) {
+        AppLogger.e(TAG, "Failed to load enabled geofences", e)
+        null
+    }
+
+    private fun getRuntimeGeofences(readFresh: Boolean = false): RuntimeGeofences =
+        synchronized(runtimeGeofencesLock) {
+            val database = dbHelper
+            // Restoring a backup replaces the DatabaseHelper singleton after swapping the file.
+            val cached = cachedRuntimeGeofences
+            if (!readFresh && cached != null && cached.database === database) return@synchronized cached
+
+            val pauseZones = mutableListOf<Geofence>()
             val regions = mutableListOf<Region>()
-            dbHelper.readableDatabase.query(
+            database.readableDatabase.query(
                 DatabaseHelper.TABLE_GEOFENCES,
-                arrayOf("id", "name", "latitude", "longitude", "radius", "created_at"),
+                arrayOf(
+                    "id", "name", "latitude", "longitude", "radius", "created_at", "pause_tracking",
+                    "pause_on_wifi", "pause_on_motionless", "motionless_timeout_minutes",
+                    "heartbeat_enabled", "heartbeat_interval_minutes",
+                ),
                 "enabled = 1",
                 null, null, null,
                 "id ASC"
@@ -121,24 +110,40 @@ class GeofenceHelper(private val context: Context) {
                 val lonIdx = cursor.getColumnIndexOrThrow("longitude")
                 val radIdx = cursor.getColumnIndexOrThrow("radius")
                 val createdIdx = cursor.getColumnIndexOrThrow("created_at")
+                val pauseIdx = cursor.getColumnIndexOrThrow("pause_tracking")
+                val wifiIdx = cursor.getColumnIndexOrThrow("pause_on_wifi")
+                val motionlessIdx = cursor.getColumnIndexOrThrow("pause_on_motionless")
+                val timeoutIdx = cursor.getColumnIndexOrThrow("motionless_timeout_minutes")
+                val heartbeatIdx = cursor.getColumnIndexOrThrow("heartbeat_enabled")
+                val heartbeatIntervalIdx = cursor.getColumnIndexOrThrow("heartbeat_interval_minutes")
 
                 while (cursor.moveToNext()) {
-                    regions.add(Region(
+                    val region = Region(
                         id = cursor.getInt(idIdx),
                         name = cursor.getString(nameIdx),
                         lat = cursor.getDouble(latIdx),
                         lon = cursor.getDouble(lonIdx),
                         radius = cursor.getDouble(radIdx),
                         createdAt = cursor.getLong(createdIdx),
-                    ))
+                    )
+                    regions.add(region)
+                    if (cursor.getInt(pauseIdx) == 1) {
+                        pauseZones.add(Geofence(
+                            name = region.name,
+                            lat = region.lat,
+                            lon = region.lon,
+                            radius = region.radius,
+                            pauseOnWifi = cursor.getInt(wifiIdx) == 1,
+                            pauseOnMotionless = cursor.getInt(motionlessIdx) == 1,
+                            motionlessTimeoutMinutes = cursor.getInt(timeoutIdx),
+                            heartbeatEnabled = cursor.getInt(heartbeatIdx) == 1,
+                            heartbeatIntervalMinutes = cursor.getInt(heartbeatIntervalIdx),
+                        ))
+                    }
                 }
             }
-            regions
-        } catch (e: Exception) {
-            AppLogger.e(TAG, "Failed to load enabled geofences", e)
-            null
+            RuntimeGeofences(database, pauseZones, regions).also { cachedRuntimeGeofences = it }
         }
-    }
 
     fun getGeofencesAsArray(): WritableArray {
         val array = Arguments.createArray()
@@ -216,9 +221,9 @@ class GeofenceHelper(private val context: Context) {
             put("created_at", System.currentTimeMillis() / 1000)
         }
 
-        return dbHelper.writableDatabase
-            .insert(DatabaseHelper.TABLE_GEOFENCES, null, values)
-            .toInt()
+        return mutateGeofences {
+            dbHelper.writableDatabase.insert(DatabaseHelper.TABLE_GEOFENCES, null, values).toInt()
+        }
     }
 
     /** PATCH-style update: null args leave the column untouched. Returns false if nothing changed. */
@@ -252,20 +257,19 @@ class GeofenceHelper(private val context: Context) {
 
         if (values.size() == 0) return false
 
-        return dbHelper.writableDatabase.update(
-            DatabaseHelper.TABLE_GEOFENCES,
-            values,
-            "id = ?",
-            arrayOf(id.toString())
-        ) > 0
+        return mutateGeofences {
+            dbHelper.writableDatabase.update(
+                DatabaseHelper.TABLE_GEOFENCES, values, "id = ?", arrayOf(id.toString())
+            )
+        } > 0
     }
 
     /** Deletes a geofence by id. */
-    fun deleteGeofence(id: Int): Boolean {
-        return dbHelper.writableDatabase.delete(
-            DatabaseHelper.TABLE_GEOFENCES,
-            "id = ?",
-            arrayOf(id.toString())
-        ) > 0
+    fun deleteGeofence(id: Int): Boolean = mutateGeofences {
+        dbHelper.writableDatabase.delete(DatabaseHelper.TABLE_GEOFENCES, "id = ?", arrayOf(id.toString()))
+    } > 0
+
+    private inline fun mutateGeofences(write: () -> Int): Int = synchronized(runtimeGeofencesLock) {
+        write().also { if (it > 0) cachedRuntimeGeofences = null }
     }
 }

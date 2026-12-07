@@ -2,6 +2,7 @@ package com.Colota.network
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiInfo
@@ -113,6 +114,59 @@ class NetworkMonitorTest {
         slot.captured.onCapabilitiesChanged(mockk(relaxed = true), caps)
 
         assertTrue(monitor.isVpnConnected())
+    }
+
+    @Test
+    fun `validated default network callbacks replace repeated binder checks`() {
+        val cm = mockk<ConnectivityManager>(relaxed = true)
+        val slot = slot<ConnectivityManager.NetworkCallback>()
+        every { cm.registerDefaultNetworkCallback(capture(slot)) } just Runs
+        val monitor = newMonitorWith(cm)
+        val network = mockk<Network>()
+
+        slot.captured.onAvailable(network)
+        slot.captured.onCapabilitiesChanged(network, internetCapabilities(validated = true, unmetered = true))
+        slot.captured.onBlockedStatusChanged(network, false)
+        assertTrue(monitor.isNetworkAvailable())
+        assertTrue(monitor.isUnmeteredConnection())
+
+        slot.captured.onCapabilitiesChanged(network, internetCapabilities(validated = false, unmetered = true))
+        assertFalse(monitor.isNetworkAvailable())
+        assertTrue(monitor.isUnmeteredConnection())
+
+        slot.captured.onBlockedStatusChanged(network, true)
+        assertFalse(monitor.isNetworkAvailable())
+        assertFalse(monitor.isUnmeteredConnection())
+
+        slot.captured.onLost(network)
+        assertFalse(monitor.isNetworkAvailable())
+        verify(exactly = 0) {
+            cm.activeNetwork
+            cm.getNetworkCapabilities(any())
+        }
+    }
+
+    @Test
+    fun `network fallback shares one binder result before callbacks arrive`() {
+        val cm = mockk<ConnectivityManager>(relaxed = true)
+        val network = mockk<Network>()
+        every { cm.activeNetwork } returns network
+        every { cm.getNetworkCapabilities(network) } returns internetCapabilities(validated = true, unmetered = true)
+        val monitor = newMonitorWith(cm)
+
+        assertTrue(monitor.isNetworkAvailable())
+        assertTrue(monitor.isUnmeteredConnection())
+        verify(exactly = 1) {
+            cm.activeNetwork
+            cm.getNetworkCapabilities(network)
+        }
+    }
+
+    private fun internetCapabilities(validated: Boolean, unmetered: Boolean): NetworkCapabilities = mockk {
+        every { hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) } returns true
+        every { hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) } returns validated
+        every { hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) } returns unmetered
+        every { hasTransport(NetworkCapabilities.TRANSPORT_VPN) } returns false
     }
 
     @Test

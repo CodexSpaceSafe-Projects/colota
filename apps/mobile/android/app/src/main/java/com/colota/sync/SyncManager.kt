@@ -74,7 +74,7 @@ class SyncManager(
     /** Queue rows an instant send is posting; a pass skips them instead of posting them a second time. */
     private val instantInFlight: MutableSet<Long> = ConcurrentHashMap.newKeySet()
 
-    private val intervalChanged = Channel<Unit>(Channel.CONFLATED)
+    private val scheduleChanged = Channel<Unit>(Channel.CONFLATED)
 
     fun updateConfig(
         endpoint: String,
@@ -89,10 +89,10 @@ class SyncManager(
         overlandBatchSize: Int = 50,
         sendsTransitions: Boolean = false,
     ) {
+        val wasEnabled = periodicSyncEnabled()
         this.endpoint = endpoint
         val intervalDiffers = syncIntervalSeconds != this.syncIntervalSeconds
         this.syncIntervalSeconds = syncIntervalSeconds
-        if (intervalDiffers) intervalChanged.trySend(Unit)
         this.retryIntervalSeconds = retryIntervalSeconds
         this.isOfflineMode = isOfflineMode
         this.syncCondition = syncCondition
@@ -102,7 +102,10 @@ class SyncManager(
         this.apiFormat = apiFormat
         this.overlandBatchSize = overlandBatchSize.coerceIn(1, 500)
         this.sendsTransitions = sendsTransitions
+        if (intervalDiffers || wasEnabled != periodicSyncEnabled()) scheduleChanged.trySend(Unit)
     }
+
+    private fun periodicSyncEnabled(): Boolean = !isOfflineMode && endpoint.isNotBlank()
 
     fun startPeriodicSync() {
         consecutiveFailures = 0
@@ -110,15 +113,21 @@ class SyncManager(
         syncJob = scope.launch {
             var resumingWait = false
             while (isActive) {
+                // No timer, queue reads or network checks are needed until uploads are configured again.
+                if (!periodicSyncEnabled()) {
+                    scheduleChanged.receive()
+                    resumingWait = true
+                    continue
+                }
                 val baseDelay = calculateNextSyncDelay(resumingWait)
-                resumingWait = withTimeoutOrNull(baseDelay * 1000L) { intervalChanged.receive() } != null
-                if (resumingWait) continue
+                resumingWait = withTimeoutOrNull(baseDelay * 1000L) { scheduleChanged.receive() } != null
+                if (resumingWait || !periodicSyncEnabled()) continue
 
                 val queued = getCachedQueuedCount()
                 val allowed = isSyncAllowed()
                 // Instant mode idles every 30 s; only a periodic tick or a stuck queue is worth a line
                 if (syncIntervalSeconds > 0 || queued > 0) {
-                    AppLogger.d(TAG, "Sync tick: queue=$queued allowed=$allowed" + if (endpoint.isBlank()) " endpoint=NONE" else "")
+                    AppLogger.d(TAG, "Sync tick: queue=$queued allowed=$allowed")
                 }
                 if (!allowed) {
                     continue

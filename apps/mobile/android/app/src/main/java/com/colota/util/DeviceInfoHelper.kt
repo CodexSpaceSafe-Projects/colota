@@ -31,9 +31,11 @@ class DeviceInfoHelper(private val context: Context) {
     }
 
     private val batteryCache = TimedCache(60000L) { getBatteryStatus() }
+    @Volatile private var observedBattery: BatterySticky? = null
 
     companion object {
         private const val TAG = "DeviceInfoHelper"
+        private const val UNKNOWN_PLUG_TYPE = Int.MIN_VALUE
 
         /** Battery percentage below which tracking stops to preserve the remaining charge. */
         const val CRITICAL_BATTERY_PERCENT = 5
@@ -51,11 +53,22 @@ class DeviceInfoHelper(private val context: Context) {
     /**
      * @return Pair of (battery level %, status code: 0=Unknown, 1=Discharging, 2=Charging, 3=Full)
      */
-    fun getCachedBatteryStatus(): Pair<Int, Int> = batteryCache.get()
+    fun getCachedBatteryStatus(): Pair<Int, Int> = observedBattery?.report ?: batteryCache.get()
 
-    fun getBatteryStatus(): Pair<Int, Int> {
-        val battery = readBatterySticky()
-        return Pair(battery.level, battery.status)
+    fun getBatteryStatus(): Pair<Int, Int> = readBatterySticky().report
+
+    /** Shares the monitor's reading with location reporting and returns whether it is critical. */
+    internal fun updateBatteryObservation(intent: Intent?, readFallback: Boolean): Boolean {
+        val broadcastBattery = intent?.takeIf { it.action == Intent.ACTION_BATTERY_CHANGED }
+            ?.let(::parseBatteryIntent)?.takeIf { it.isComplete }
+        val battery = broadcastBattery ?: if (readFallback) readBatterySticky() else null
+        observedBattery = battery?.takeIf { it.isComplete }
+        return battery?.isCritical(CRITICAL_BATTERY_PERCENT) == true
+    }
+
+    internal fun clearBatteryObservation() {
+        batteryCache.invalidate()
+        observedBattery = null
     }
 
     fun getBatteryStatusString(): String {
@@ -63,21 +76,31 @@ class DeviceInfoHelper(private val context: Context) {
         return "$level% (${BatteryStatus.toDisplayString(status)})"
     }
 
-    fun isBatteryCritical(threshold: Int = CRITICAL_BATTERY_PERCENT): Boolean {
-        val battery = readBatterySticky()
-        return battery.level < threshold && !battery.isPlugged
-    }
+    fun isBatteryCritical(threshold: Int = CRITICAL_BATTERY_PERCENT): Boolean =
+        readBatterySticky().isCritical(threshold)
 
     /** True when device is connected to any power source (AC, USB, wireless). */
     fun isPluggedIn(): Boolean = readBatterySticky().isPlugged
 
-    private data class BatterySticky(val level: Int, val status: Int, val isPlugged: Boolean)
+    private class BatterySticky(
+        private val level: Int,
+        status: Int,
+        val isPlugged: Boolean,
+        val isComplete: Boolean,
+    ) {
+        val report = level to status
 
-    private fun readBatterySticky(): BatterySticky {
-        val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        fun isCritical(threshold: Int) = level < threshold && !isPlugged
+    }
+
+    private fun readBatterySticky(): BatterySticky =
+        parseBatteryIntent(context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)))
+
+    private fun parseBatteryIntent(intent: Intent?): BatterySticky {
         val rawLevel = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
         val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
-        val pct = if (rawLevel >= 0 && scale > 0) (rawLevel * 100) / scale else 100
+        val hasLevel = rawLevel >= 0 && scale > 0
+        val pct = if (hasLevel) (rawLevel * 100) / scale else 100
         val rawStatus = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
         val status = when (rawStatus) {
             BatteryManager.BATTERY_STATUS_CHARGING -> BatteryStatus.CHARGING
@@ -86,8 +109,9 @@ class DeviceInfoHelper(private val context: Context) {
             BatteryManager.BATTERY_STATUS_NOT_CHARGING -> BatteryStatus.DISCHARGING
             else -> BatteryStatus.UNKNOWN
         }
-        val plugged = (intent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
-        return BatterySticky(pct, status, plugged)
+        val rawPlugged = intent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, UNKNOWN_PLUG_TYPE) ?: UNKNOWN_PLUG_TYPE
+        val hasPlugType = rawPlugged != UNKNOWN_PLUG_TYPE
+        return BatterySticky(pct, status, hasPlugType && rawPlugged != 0, hasLevel && hasPlugType)
     }
 
     fun invalidateBatteryCache() = batteryCache.invalidate()

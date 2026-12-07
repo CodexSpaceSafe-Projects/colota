@@ -9,6 +9,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
 class GeofenceHelperTest {
@@ -61,6 +62,42 @@ class GeofenceHelperTest {
     @Test
     fun `getGeofenceByName returns null for unknown name`() {
         assertNull(helper.getGeofenceByName("Unknown"))
+    }
+
+    @Test
+    fun `runtime pause and reporting cache observes changes from another helper`() {
+        val runtime = GeofenceHelper(ApplicationProvider.getApplicationContext())
+        val fix = mockLocation(52.5, 13.4)
+        assertNull(runtime.getPauseZone(fix))
+        assertTrue(runtime.getEnabledRegions().orEmpty().isEmpty())
+
+        val id = helper.insertGeofence("Home", 52.5, 13.4, 150.0, pause = true)
+        assertEquals("Home", runtime.getPauseZone(fix)?.name)
+        assertEquals(id, runtime.getEnabledRegions()?.single()?.id)
+
+        assertTrue(helper.updateGeofence(id, pauseTracking = false))
+        assertNull(runtime.getPauseZone(fix))
+        assertEquals(id, runtime.getEnabledRegions()?.single()?.id)
+
+        assertTrue(helper.deleteGeofence(id))
+        assertTrue(runtime.getEnabledRegions().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun `runtime snapshot switches to restored geofences after database swap`() {
+        val snapshot = File.createTempFile("empty-geofences", ".db").also { it.delete() }
+        try {
+            db.snapshotTo(snapshot)
+            helper.insertGeofence("Old zone", 52.5, 13.4, 150.0, pause = true)
+            assertNotNull(helper.getGeofenceByName("Old zone"))
+
+            DatabaseHelper.replaceLiveDatabase(ApplicationProvider.getApplicationContext(), snapshot)
+            db = DatabaseHelper.getInstance(ApplicationProvider.getApplicationContext())
+            assertNull(helper.getGeofenceByName("Old zone"))
+            assertTrue(helper.getEnabledRegions().orEmpty().isEmpty())
+        } finally {
+            snapshot.delete()
+        }
     }
 
     @Test

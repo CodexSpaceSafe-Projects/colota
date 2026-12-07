@@ -11,6 +11,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
+import androidx.annotation.RequiresApi
 import com.Colota.util.AppLogger
 import com.Colota.util.TimedCache
 import java.util.concurrent.atomic.AtomicInteger
@@ -23,9 +24,28 @@ class NetworkMonitor(context: Context) {
     companion object {
         private const val TAG = "NetworkMonitor"
         private const val NETWORK_CHECK_CACHE_MS = 5000L
+        private val DISCONNECTED = InternetState(available = false, unmetered = false)
     }
 
+    private data class InternetState(val available: Boolean, val unmetered: Boolean)
+
+    private data class DefaultNetworkState(
+        val network: Network?,
+        val internet: InternetState? = null,
+        val blocked: Boolean? = null,
+    )
+
     private val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    private val fallbackInternetState = TimedCache(NETWORK_CHECK_CACHE_MS) {
+        try {
+            val network = connectivityManager.activeNetwork
+            connectivityManager.getNetworkCapabilities(network)?.toInternetState() ?: DISCONNECTED
+        } catch (e: Exception) {
+            AppLogger.e(TAG, "Network check failed", e)
+            DISCONNECTED
+        }
+    }
+    @Volatile private var defaultNetworkState: DefaultNetworkState? = null
 
     @Volatile var currentSsid: String = ""
         private set
@@ -90,6 +110,8 @@ class NetworkMonitor(context: Context) {
             AppLogger.e(TAG, "Failed to unregister network callback", e)
         }
         networkCallback = createNetworkCallback(withSsid = enabled)
+        defaultNetworkState = null
+        fallbackInternetState.invalidate()
         try {
             connectivityManager.registerDefaultNetworkCallback(networkCallback)
             // Committed only once a callback is live, so a failed swap can be retried.
@@ -120,26 +142,55 @@ class NetworkMonitor(context: Context) {
     }
 
     private fun createNetworkCallback(withSsid: Boolean): ConnectivityManager.NetworkCallback {
-        fun update(caps: NetworkCapabilities) {
+        return if (withSsid && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            DefaultNetworkCallback(withSsid, ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO)
+        } else {
+            DefaultNetworkCallback(withSsid)
+        }
+    }
+
+    private inner class DefaultNetworkCallback : ConnectivityManager.NetworkCallback {
+        private val withSsid: Boolean
+
+        constructor(withSsid: Boolean) : super() {
+            this.withSsid = withSsid
+        }
+
+        @RequiresApi(Build.VERSION_CODES.S)
+        constructor(withSsid: Boolean, flags: Int) : super(flags) {
+            this.withSsid = withSsid
+        }
+
+        override fun onAvailable(network: Network) = ifCurrent {
+            defaultNetworkState = DefaultNetworkState(network)
+            fallbackInternetState.invalidate()
+        }
+
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = ifCurrent {
+            val state = defaultNetworkState
+            if (state?.network == network) defaultNetworkState = state.copy(internet = caps.toInternetState())
             if (withSsid) currentSsid = wifiNames.read(caps)
             isVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
             notifyWifiStateIfChanged()
         }
-        fun clear() {
+
+        override fun onBlockedStatusChanged(network: Network, blocked: Boolean) = ifCurrent {
+            val state = defaultNetworkState
+            if (state?.network == network) defaultNetworkState = state.copy(blocked = blocked)
+        }
+
+        override fun onLost(network: Network) = ifCurrent {
+            val activeNetwork = defaultNetworkState?.network
+            if (activeNetwork != null && activeNetwork != network) return@ifCurrent
+            defaultNetworkState = DefaultNetworkState(null, DISCONNECTED, blocked = false)
             currentSsid = ""
             isVpn = false
             notifyWifiStateIfChanged()
         }
 
-        return if (withSsid && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
-                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = update(caps)
-                override fun onLost(network: Network) = clear()
-            }
-        } else {
-            object : ConnectivityManager.NetworkCallback() {
-                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = update(caps)
-                override fun onLost(network: Network) = clear()
+        private inline fun ifCurrent(action: () -> Unit) {
+            synchronized(this@NetworkMonitor) {
+                if (networkCallback === this) action()
             }
         }
     }
@@ -175,41 +226,28 @@ class NetworkMonitor(context: Context) {
         }
     }
 
-    private val networkCache = TimedCache(NETWORK_CHECK_CACHE_MS) {
-        try {
-            val network = connectivityManager.activeNetwork
-            val capabilities = connectivityManager.getNetworkCapabilities(network)
-            capabilities != null &&
-            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        } catch (e: Exception) {
-            AppLogger.e(TAG, "Network check failed", e)
-            false
+    private fun NetworkCapabilities.toInternetState() = InternetState(
+        available = hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+        unmetered = hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
+    )
+
+    private fun internetState(): InternetState {
+        val state = defaultNetworkState
+        return when (state?.blocked) {
+            true -> DISCONNECTED
+            false -> state.internet ?: fallbackInternetState.get()
+            // The blocked-status callback was introduced in Android Q. Until it arrives (or
+            // when callback registration fails), an active-network read also respects UID blocks.
+            null -> fallbackInternetState.get()
         }
     }
 
-    /**
-     * Checks for an active, validated internet connection with caching.
-     */
-    fun isNetworkAvailable(): Boolean = networkCache.get()
+    /** Checks for an active, validated internet connection. */
+    fun isNetworkAvailable(): Boolean = internetState().available
 
-    private val unmeteredCache = TimedCache(NETWORK_CHECK_CACHE_MS) {
-        try {
-            val network = connectivityManager.activeNetwork
-            val capabilities = connectivityManager.getNetworkCapabilities(network)
-            capabilities != null &&
-            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-        } catch (e: Exception) {
-            AppLogger.e(TAG, "Unmetered check failed", e)
-            false
-        }
-    }
-
-    /**
-     * Returns true when the active network is unmetered (Wi-Fi, Ethernet, etc.).
-     * Cached for [NETWORK_CHECK_CACHE_MS] to avoid repeated IPC calls.
-     */
-    fun isUnmeteredConnection(): Boolean = unmeteredCache.get()
+    /** Returns true when the active network is unmetered (Wi-Fi, Ethernet, etc.). */
+    fun isUnmeteredConnection(): Boolean = internetState().unmetered
 
     /**
      * Returns true when connected to a WiFi network matching the given SSID.

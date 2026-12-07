@@ -127,17 +127,18 @@ class RawSensorMotionDetectorTest {
     }
 
     @Test
-    fun `start registers accelerometer with batched FIFO and SIG_MOTION`() {
+    fun `start registers the batched accelerometer while moving`() {
         val detector = makeDetector()
         detector.start { /* no-op */ }
         verify { sensorManager.registerListener(any(), accelSensor, SensorManager.SENSOR_DELAY_NORMAL, 30_000_000, any<Handler>()) }
-        verify { sensorManager.requestTriggerSensor(any(), sigMotionSensor) }
+        verify(exactly = 0) { sensorManager.requestTriggerSensor(any(), sigMotionSensor) }
     }
 
     @Test
     fun `start is idempotent - second call does not re-register`() {
         val detector = makeDetector()
         detector.start { }
+        detector.forceState(MotionState.STATIONARY)
         detector.start { }
         verify(exactly = 1) { sensorManager.registerListener(any(), accelSensor, any(), any<Int>(), any<Handler>()) }
         verify(exactly = 1) { sensorManager.requestTriggerSensor(any(), sigMotionSensor) }
@@ -147,6 +148,7 @@ class RawSensorMotionDetectorTest {
     fun `stop unregisters both sensors`() {
         val detector = makeDetector()
         detector.start { }
+        detector.forceState(MotionState.STATIONARY)
         detector.stop()
         verify { sensorManager.unregisterListener(any(), accelSensor) }
         verify { sensorManager.cancelTriggerSensor(any(), sigMotionSensor) }
@@ -164,6 +166,7 @@ class RawSensorMotionDetectorTest {
     fun `start works when SIG_MOTION sensor is missing`() {
         val detector = makeDetector(sigMotionAvailable = false)
         detector.start { }
+        detector.forceState(MotionState.STATIONARY)
         verify { sensorManager.registerListener(any(), accelSensor, any(), any<Int>(), any<Handler>()) }
         verify(exactly = 0) { sensorManager.requestTriggerSensor(any(), any()) }
     }
@@ -264,6 +267,7 @@ class RawSensorMotionDetectorTest {
         }
 
         assertEquals(listOf(MotionState.STATIONARY), received)
+        verify(exactly = 1) { sensorManager.requestTriggerSensor(any(), sigMotionSensor) }
     }
 
     @Test
@@ -339,14 +343,48 @@ class RawSensorMotionDetectorTest {
     }
 
     @Test
-    fun `SIG_MOTION re-arms itself after firing`() {
+    fun `SIG_MOTION waits for the next stationary period after firing`() {
         val detector = makeDetector()
         detector.start { /* no-op */ }
+        detector.forceState(MotionState.STATIONARY)
 
         sigListenerSlot.captured.onTrigger(mockk<TriggerEvent>(relaxed = true))
 
-        // Initial registration in start() + re-arm inside onTrigger().
+        verify(exactly = 1) { sensorManager.requestTriggerSensor(any(), sigMotionSensor) }
+        detector.forceState(MotionState.STATIONARY)
         verify(exactly = 2) { sensorManager.requestTriggerSensor(any(), sigMotionSensor) }
+    }
+
+    @Test
+    fun `a canceled SIG_MOTION callback cannot resume a later stationary period`() {
+        val received = mutableListOf<MotionState>()
+        val detector = makeDetector()
+        detector.start { received += it }
+        detector.forceState(MotionState.STATIONARY)
+        val previousTrigger = sigListenerSlot.captured
+
+        detector.forceState(MotionState.MOVING)
+        detector.forceState(MotionState.STATIONARY)
+        received.clear()
+        previousTrigger.onTrigger(mockk<TriggerEvent>(relaxed = true))
+
+        verify(exactly = 1) { sensorManager.cancelTriggerSensor(previousTrigger, sigMotionSensor) }
+        assertTrue(received.isEmpty())
+        assertNotSame(previousTrigger, sigListenerSlot.captured)
+    }
+
+    @Test
+    fun `SIG_MOTION callback after stop cannot rearm the sensor`() {
+        val detector = makeDetector()
+        detector.start { }
+        detector.forceState(MotionState.STATIONARY)
+        val trigger = sigListenerSlot.captured
+
+        detector.stop()
+        trigger.onTrigger(mockk<TriggerEvent>(relaxed = true))
+
+        verify(exactly = 1) { sensorManager.requestTriggerSensor(any(), sigMotionSensor) }
+        verify(exactly = 1) { sensorManager.cancelTriggerSensor(trigger, sigMotionSensor) }
     }
 
     @Test
@@ -403,6 +441,7 @@ class RawSensorMotionDetectorTest {
         detector.resyncStationaryBaseline()
 
         assertTrue(received.isEmpty())
+        verify(exactly = 1) { sensorManager.requestTriggerSensor(any(), sigMotionSensor) }
     }
 
     @Test

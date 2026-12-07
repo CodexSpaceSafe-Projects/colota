@@ -55,8 +55,6 @@ class NotificationHelper(
 
     private var lastKey: String? = null
 
-    private val strings: Context get() = AppLanguage.context(context)
-
     /** From Android 12 the collapsed row shows the app name only when there is no title. */
     private val headerless = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
 
@@ -70,6 +68,7 @@ class NotificationHelper(
     }
 
     fun createChannel() {
+        val strings = AppLanguage.context(context)
         val channel = NotificationChannel(
             CHANNEL_ID,
             strings.getString(R.string.channel_tracking),
@@ -129,6 +128,7 @@ class NotificationHelper(
             PendingIntent.FLAG_IMMUTABLE
         )
 
+        val strings = AppLanguage.context(context)
         val title = strings.getString(R.string.stopped_title)
         val text = strings.getString(reason.text)
         return NotificationCompat.Builder(
@@ -158,46 +158,54 @@ class NotificationHelper(
         else -> "$state · $text"
     }
 
-    fun buildRestoringNotification(whenMs: Long): Notification =
-        buildTrackingNotification(Status(str(R.string.status_searching), ""), whenMs)
+    fun buildRestoringNotification(whenMs: Long): Notification {
+        val title = AppLanguage.context(context).getString(R.string.status_searching)
+        return buildTrackingNotification(Status(title, ""), whenMs)
+    }
 
     /** Title is the recording state, text the sending state. */
     fun buildStatus(input: StatusInput, now: Long = System.currentTimeMillis()): Status {
-        val send = sendSegment(input, now)
-        val tracking = str(R.string.status_tracking)
+        val strings = AppLanguage.context(context)
+        val send = strings.sendSegment(input, now)
         return when {
-            !input.locationEnabled -> Status(str(R.string.status_location_off), "${str(R.string.status_not_recording)} · $send")
-            input.isPaused -> Status(str(R.string.status_paused), "${pauseDetail(input)} · $send")
-            !input.hasFix -> Status(str(R.string.status_searching), send)
-            input.isStationary -> Status(tracking, "${str(R.string.status_stationary)} · $send")
-            else -> Status(tracking, send)
+            !input.locationEnabled -> Status(
+                strings.getString(R.string.status_location_off),
+                "${strings.getString(R.string.status_not_recording)} · $send"
+            )
+            input.isPaused -> Status(strings.getString(R.string.status_paused), "${strings.pauseDetail(input)} · $send")
+            !input.hasFix -> Status(strings.getString(R.string.status_searching), send)
+            input.isStationary -> Status(
+                strings.getString(R.string.status_tracking),
+                "${strings.getString(R.string.status_stationary)} · $send"
+            )
+            else -> Status(strings.getString(R.string.status_tracking), send)
         }
     }
 
-    private fun str(@StringRes id: Int, vararg args: Any): String =
-        if (args.isEmpty()) strings.getString(id) else strings.getString(id, *args)
+    private fun Context.count(id: Int, n: Int): String = resources.getQuantityString(id, n, n)
 
-    private fun count(id: Int, n: Int): String = strings.resources.getQuantityString(id, n, n)
-
-    private fun pauseDetail(input: StatusInput): String = when {
-        input.isWifiPaused -> str(R.string.status_pause_wifi)
-        input.isMotionlessPaused -> str(R.string.status_pause_motionless)
-        else -> str(R.string.status_pause_zone)
+    private fun Context.pauseDetail(input: StatusInput): String = when {
+        input.isWifiPaused -> getString(R.string.status_pause_wifi)
+        input.isMotionlessPaused -> getString(R.string.status_pause_motionless)
+        else -> getString(R.string.status_pause_zone)
     }
 
-    private fun sendSegment(input: StatusInput, now: Long): String = when {
-        input.isOfflineMode -> str(R.string.status_offline)
+    private fun Context.sendSegment(input: StatusInput, now: Long): String = when {
+        input.isOfflineMode -> getString(R.string.status_offline)
         input.queuedCount > 0 && input.lastSyncTime > 0 ->
             "${count(R.plurals.status_queued, input.queuedCount)} · " +
-                str(R.string.status_last_sync, formatTimeSinceSync(input.lastSyncTime, now))
+                getString(R.string.status_last_sync, this.formatTimeSinceSync(input.lastSyncTime, now))
         input.queuedCount > 0 -> count(R.plurals.status_queued, input.queuedCount)
-        else -> str(R.string.status_all_sent)
+        else -> getString(R.string.status_all_sent)
     }
 
-    fun formatTimeSinceSync(lastSyncTime: Long, now: Long): String {
+    fun formatTimeSinceSync(lastSyncTime: Long, now: Long): String =
+        AppLanguage.context(context).formatTimeSinceSync(lastSyncTime, now)
+
+    private fun Context.formatTimeSinceSync(lastSyncTime: Long, now: Long): String {
         val minutes = ((now - lastSyncTime) / 60_000).toInt()
         return when {
-            minutes < 1 -> str(R.string.sync_just_now)
+            minutes < 1 -> getString(R.string.sync_just_now)
             minutes < 60 -> count(R.plurals.sync_minutes_ago, minutes)
             minutes < 1440 -> count(R.plurals.sync_hours_ago, minutes / 60)
             else -> count(R.plurals.sync_days_ago, minutes / 1440)

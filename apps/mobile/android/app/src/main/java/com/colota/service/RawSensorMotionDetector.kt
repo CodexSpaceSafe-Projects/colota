@@ -24,8 +24,8 @@ import kotlin.math.sqrt
  * Accelerometer variance (30s batched FIFO) plus TYPE_SIGNIFICANT_MOTION.
  * Variance handles both STATIONARY and MOVING transitions with hysteresis and
  * catches sustained low-amplitude vibration (still phone in a moving vehicle)
- * that SIG_MOTION filters out. SIG_MOTION runs in parallel for instant wake on
- * sharp events.
+ * that SIG_MOTION filters out. The wake-up sensor is armed while stationary to
+ * resume immediately on sharp motion.
  *
  * @param getStationaryDwellMs read on each sample; lets the service inject the
  *   per-zone motionlessTimeoutMinutes without restarting the detector.
@@ -59,6 +59,7 @@ class RawSensorMotionDetector(
 
     @Volatile private var listener: ((MotionState) -> Unit)? = null
     @Volatile private var currentState: MotionState = MotionState.MOVING
+    private var armedSignificantMotion: TriggerEventListener? = null
 
     private val sampleWindow = ArrayDeque<Sample>()
     private var aboveThresholdSinceMs: Long = 0L
@@ -80,11 +81,31 @@ class RawSensorMotionDetector(
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
     }
 
-    private val sigMotionListener = object : TriggerEventListener() {
-        override fun onTrigger(event: TriggerEvent?) {
-            sigMotionSensor?.let { sensorManager.requestTriggerSensor(this, it) }
-            sensorHandler?.post { transitionTo(MotionState.MOVING, "sig_motion") }
+    // Called under lifecycleLock. Use a distinct listener for each registration so a callback
+    // queued before cancellation cannot change the state of a later stationary period.
+    private fun armSignificantMotion() {
+        val sensor = sigMotionSensor ?: return
+        if (armedSignificantMotion != null) return
+
+        val trigger = object : TriggerEventListener() {
+            override fun onTrigger(event: TriggerEvent?) {
+                sensorHandler?.post {
+                    synchronized(lifecycleLock) {
+                        if (armedSignificantMotion !== this) return@synchronized
+                        // The framework clears a one-shot registration before invoking us.
+                        armedSignificantMotion = null
+                        transitionTo(MotionState.MOVING, "sig_motion")
+                    }
+                }
+            }
         }
+        if (sensorManager.requestTriggerSensor(trigger, sensor)) armedSignificantMotion = trigger
+    }
+
+    private fun disarmSignificantMotion() {
+        val trigger = armedSignificantMotion ?: return
+        armedSignificantMotion = null
+        sensorManager.cancelTriggerSensor(trigger, sigMotionSensor)
     }
 
     override fun start(listener: (MotionState) -> Unit) {
@@ -104,9 +125,6 @@ class RawSensorMotionDetector(
             accelSensor?.let {
                 sensorManager.registerListener(accelListener, it, SensorManager.SENSOR_DELAY_NORMAL, MAX_REPORT_LATENCY_US, handler)
             }
-            sigMotionSensor?.let {
-                sensorManager.requestTriggerSensor(sigMotionListener, it)
-            }
         }
         AppLogger.d(TAG, "Started (accel=${accelSensor != null}, sigMotion=${sigMotionSensor != null}, batchUs=$MAX_REPORT_LATENCY_US)")
     }
@@ -116,7 +134,7 @@ class RawSensorMotionDetector(
             if (listener == null) return
             listener = null
             accelSensor?.let { sensorManager.unregisterListener(accelListener, it) }
-            sigMotionSensor?.let { sensorManager.cancelTriggerSensor(sigMotionListener, it) }
+            disarmSignificantMotion()
             mainHandler.removeCallbacksAndMessages(null)
             sensorHandler?.removeCallbacksAndMessages(null)
             sensorThread?.quitSafely()
@@ -140,10 +158,14 @@ class RawSensorMotionDetector(
     fun resyncStationaryBaseline() {
         val handler = sensorHandler ?: return
         handler.post {
-            if (BuildConfig.DEBUG) AppLogger.d(TAG, "Resynced to STATIONARY (was $currentState)")
-            currentState = MotionState.STATIONARY
-            aboveThresholdSinceMs = 0L
-            belowThresholdSinceMs = 0L
+            synchronized(lifecycleLock) {
+                if (sensorHandler !== handler) return@synchronized
+                if (BuildConfig.DEBUG) AppLogger.d(TAG, "Resynced to STATIONARY (was $currentState)")
+                currentState = MotionState.STATIONARY
+                aboveThresholdSinceMs = 0L
+                belowThresholdSinceMs = 0L
+                armSignificantMotion()
+            }
         }
     }
 
@@ -201,10 +223,15 @@ class RawSensorMotionDetector(
     }
 
     private fun transitionTo(newState: MotionState, reason: String) {
-        if (currentState == newState) return
-        currentState = newState
-        AppLogger.i(TAG, "State -> $newState ($reason)")
-        // Re-read listener at delivery: a stop() between post and run nulls it, and this exits.
-        mainHandler.post { listener?.invoke(newState) }
+        synchronized(lifecycleLock) {
+            val handler = sensorHandler ?: return
+            if (currentState == newState) return
+            currentState = newState
+            if (newState == MotionState.STATIONARY) armSignificantMotion() else disarmSignificantMotion()
+            AppLogger.i(TAG, "State -> $newState ($reason)")
+            mainHandler.post {
+                if (sensorHandler === handler) listener?.invoke(newState)
+            }
+        }
     }
 }

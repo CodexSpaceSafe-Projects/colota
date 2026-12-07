@@ -390,7 +390,7 @@ class ProfileManager(
 
     /** Only the fix that completes the window can conclude stillness; a stopped stream never does. */
     private fun evaluateStationaryState(location: android.location.Location) {
-        if (ProfileConstants.CONDITION_STATIONARY !in getNeededConditionTypes()) return
+        if (profileHelper.getEnabledProfiles().none { it.conditionType == ProfileConstants.CONDITION_STATIONARY }) return
 
         val sampleAtMs = location.time
         val gapMs = if (lastSampleAtMs == 0L) -1L else sampleAtMs - lastSampleAtMs

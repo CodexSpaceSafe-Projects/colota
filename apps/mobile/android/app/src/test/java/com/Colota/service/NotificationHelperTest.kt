@@ -2,7 +2,9 @@ package com.Colota.service
 
 import android.app.Notification
 import android.app.NotificationManager
+import android.content.res.Configuration
 import com.Colota.R
+import com.Colota.util.AppLanguage
 import io.mockk.*
 import org.junit.Assert.*
 import org.junit.Before
@@ -12,6 +14,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.util.Locale
 
 /**
  * Tests for NotificationHelper using a real instance on the Robolectric app context:
@@ -243,6 +246,29 @@ class NotificationHelperTest {
             "12 queued · last sync 3 min ago",
             status(input(hasFix = true, queuedCount = 12, lastSyncTime = NOW - 180_000L)).text
         )
+    }
+
+    @Test
+    fun `status resolves current language once for both labels and plural messages`() {
+        val app = RuntimeEnvironment.getApplication()
+        val spanish = app.createConfigurationContext(Configuration(app.resources.configuration).apply {
+            setLocale(Locale.forLanguageTag("es"))
+        })
+        val sample = input(hasFix = true, queuedCount = 12, lastSyncTime = NOW - 180_000L)
+        mockkObject(AppLanguage)
+        try {
+            every { AppLanguage.context(app) } returns spanish andThen app
+
+            val localized = status(sample)
+            val queued = spanish.resources.getQuantityString(R.plurals.status_queued, 12, 12)
+            val sinceSync = spanish.resources.getQuantityString(R.plurals.sync_minutes_ago, 3, 3)
+            val lastSync = spanish.getString(R.string.status_last_sync, sinceSync)
+            assertEquals(NotificationHelper.Status(spanish.getString(R.string.status_tracking), "$queued · $lastSync"), localized)
+            assertEquals(NotificationHelper.Status("Tracking", "12 queued · last sync 3 min ago"), status(sample))
+            verify(exactly = 2) { AppLanguage.context(app) }
+        } finally {
+            unmockkObject(AppLanguage)
+        }
     }
 
     @Test

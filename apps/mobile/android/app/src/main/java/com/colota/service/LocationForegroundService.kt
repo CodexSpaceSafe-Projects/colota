@@ -35,6 +35,7 @@ import android.content.pm.ServiceInfo
 import android.os.*
 import androidx.core.app.ServiceCompat
 import com.Colota.location.BackgroundLocationBackup
+import com.Colota.location.LocationAccuracy
 import com.Colota.location.LocationProvider
 import com.Colota.location.LocationProviderFactory
 import com.Colota.location.LocationUpdateCallback
@@ -111,8 +112,10 @@ class LocationForegroundService : Service() {
         }
     }
 
-    /** Whether the currently-registered location request bypasses the OS-level distance filter. */
-    @Volatile private var lastRequestedBypassOsFilter: Boolean = false
+    private data class StreamRequest(val intervalMs: Long, val minDistanceMeters: Float, val accuracy: LocationAccuracy)
+
+    // Main thread. Settings and profile changes only replace the subscription when the OS request changes.
+    private var registeredStreamRequest: StreamRequest? = null
 
     /**
      * Pause-zone state. Threading contract:
@@ -277,7 +280,6 @@ class LocationForegroundService : Service() {
         dbHelper = DatabaseHelper.getInstance(this)
         deviceInfoHelper = DeviceInfoHelper(this)
         batteryMonitor = BatteryMonitor(this, deviceInfoHelper) { onBatteryCritical() }
-        lastBroadcastLocationEnabled = deviceInfoHelper.isLocationEnabled()
         networkMonitor = NetworkMonitor(this)
         networkManager = NetworkManager(this, networkMonitor)
         geofenceHelper = GeofenceHelper(this)
@@ -303,6 +305,7 @@ class LocationForegroundService : Service() {
         }
 
         registerLocationProvidersReceiver()
+        lastBroadcastLocationEnabled = deviceInfoHelper.isLocationEnabled()
         registerDebugMotionReceiver()
 
         AppLogger.d(TAG, "Service created - provider: ${locationProvider.javaClass.simpleName}, motionSensor=${motionDetector?.isAvailable}")
@@ -527,14 +530,8 @@ class LocationForegroundService : Service() {
         profileManager.invalidateProfiles()
         conditionMonitor.start()
         profileManager.evaluate()
-        // evaluate() may have triggered a profile switch, which already restarts the
-        // location request. Compare what is currently registered with what is now needed;
-        // only restart when they differ (eg user enabled a speed profile while no profile
-        // matches yet, so evaluate() didn't switch anything).
-        if (isLocationUpdatesRegistered() && needsLocationStreamForProfiles() != lastRequestedBypassOsFilter) {
-            stopLocationUpdates()
-            setupLocationUpdates()
-        }
+        // A profile edit can change the OS distance filter even when no profile switch occurs.
+        if (isLocationUpdatesRegistered()) setupLocationUpdates()
     }
 
     /** [stopAfter] when the flush is the only reason this service exists, so it doesn't linger. */
@@ -549,7 +546,6 @@ class LocationForegroundService : Service() {
         locationRestartJob?.cancel()
         locationRestartJob = serviceScope?.launch {
             withContext(Dispatchers.Main) {
-                stopLocationUpdates()
                 syncManager.stopPeriodicSync()
 
                 setupLocationUpdates(skipEntryDelay = true)
@@ -632,11 +628,20 @@ class LocationForegroundService : Service() {
     }
 
     private fun setupLocationUpdates(skipEntryDelay: Boolean = false) {
-        if (isWifiPaused || isMotionlessPaused) return  // GPS intentionally stopped by a zone pause hold
+        if (isWifiPaused || isMotionlessPaused) {
+            if (isLocationUpdatesRegistered()) stopLocationUpdates()
+            return
+        }
 
-        // The resume paths reach here without a stop, and the assignment below would orphan the old
-        // callback with no reference left to unregister it.
-        locationUpdateCallback?.let { locationProvider.removeLocationUpdates(it) }
+        val request = StreamRequest(
+            intervalMs = config.interval,
+            minDistanceMeters = if (needsLocationStreamForProfiles()) 0f else config.minUpdateDistance,
+            accuracy = config.accuracyMode
+        )
+        if (isLocationUpdatesRegistered()) {
+            if (registeredStreamRequest == request) return
+            stopLocationUpdates()
+        }
 
         val callback = object : LocationUpdateCallback {
             override fun onLocationUpdate(location: Location) {
@@ -663,20 +668,17 @@ class LocationForegroundService : Service() {
             return
         }
 
-        val bypassOsFilter = needsLocationStreamForProfiles()
-        val osMinDistance = if (bypassOsFilter) 0f else config.minUpdateDistance
-        
-        AppLogger.d(TAG, "Requesting location updates: interval=${config.interval}ms, distance=${config.minUpdateDistance}m, osFilter=${osMinDistance}m, accuracyMode=${config.accuracyMode.wireName}")
+        AppLogger.d(TAG, "Requesting location updates: interval=${request.intervalMs}ms, distance=${config.minUpdateDistance}m, osFilter=${request.minDistanceMeters}m, accuracyMode=${request.accuracy.wireName}")
 
         try {
             locationProvider.requestLocationUpdates(
-                intervalMs = config.interval,
-                minDistanceMeters = osMinDistance,
-                accuracy = config.accuracyMode,
+                intervalMs = request.intervalMs,
+                minDistanceMeters = request.minDistanceMeters,
+                accuracy = request.accuracy,
                 looper = Looper.getMainLooper(),
                 callback = callback
             )
-            lastRequestedBypassOsFilter = bypassOsFilter
+            registeredStreamRequest = request
 
             // A restored pause must be re-checked against a fresh fix: a cached fix can only re-enter,
             // never exit, so a departed user would stay latched. A usable fix resumes only if it places
@@ -731,6 +733,7 @@ class LocationForegroundService : Service() {
         stopPauseWatchdog()
         locationUpdateCallback?.let { locationProvider.removeLocationUpdates(it) }
         locationUpdateCallback = null
+        registeredStreamRequest = null
         clearImpossibleJumpRun()
     }
 
@@ -1667,7 +1670,7 @@ class LocationForegroundService : Service() {
     private fun statusInput(): NotificationHelper.StatusInput {
         val offline = ::config.isInitialized && config.isOfflineMode
         return NotificationHelper.StatusInput(
-            locationEnabled = deviceInfoHelper.isLocationEnabled(),
+            locationEnabled = lastBroadcastLocationEnabled,
             isPaused = insidePauseZone,
             isWifiPaused = isWifiPaused,
             isMotionlessPaused = isMotionlessPaused,
@@ -1812,11 +1815,9 @@ class LocationForegroundService : Service() {
 
         pushConfigToSyncManager()
 
-        // Synchronous restart on Main thread to avoid duplicate locations from
-        // the old listener firing during an async coroutine window.
+        // Replace a changed stream request synchronously on Main.
         locationRestartJob?.cancel()
         locationRestartJob = null
-        stopLocationUpdates()
         setupLocationUpdates()
 
         // A stationary device gets no OS-pushed fixes, so drive it with an active heartbeat instead.

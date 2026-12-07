@@ -102,6 +102,25 @@ class AppFileLoggerTest {
     }
 
     @Test
+    fun `one buffered line triggers a flush without another log or explicit read`() {
+        val dir = tempFolder.newFolder("timed-flush")
+        val timedLogger = AppFileLogger(logDir = dir, flushIntervalMs = 20L)
+        try {
+            timedLogger.setEnabled(true)
+            timedLogger.log("INFO", "TAG", "timed-flush")
+            val file = File(dir, AppFileLogger.LOG_FILE)
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (System.nanoTime() < deadline) {
+                if (file.exists() && file.readText().contains("timed-flush")) return
+                Thread.sleep(10L)
+            }
+            fail("Buffered log entry did not reach disk")
+        } finally {
+            timedLogger.shutdown()
+        }
+    }
+
+    @Test
     fun `getRecentEntries caps to the most recent LIVE_TAIL_LINES`() {
         logger.setEnabled(true)
         val total = AppFileLogger.LIVE_TAIL_LINES + 500

@@ -245,7 +245,7 @@ class DeviceInfoHelperTest {
             every { getIntExtra(BatteryManager.EXTRA_LEVEL, -1) } returns level
             every { getIntExtra(BatteryManager.EXTRA_SCALE, -1) } returns scale
             every { getIntExtra(BatteryManager.EXTRA_STATUS, -1) } returns status
-            every { getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) } returns plugged
+            every { getIntExtra(BatteryManager.EXTRA_PLUGGED, any()) } returns plugged
         }
         every { context.registerReceiver(null, any()) } returns batteryIntent
     }

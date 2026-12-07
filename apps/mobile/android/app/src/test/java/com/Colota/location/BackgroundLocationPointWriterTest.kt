@@ -82,6 +82,7 @@ class BackgroundLocationPointWriterTest {
 
     @Test
     fun `backup skips writing when pause-zone definitions cannot be read`() {
+        assertTrue(GeofenceHelper(context).getEnabledRegions().orEmpty().isEmpty())
         db.writableDatabase.execSQL("DROP TABLE geofences")
         assertThrows(SQLiteException::class.java) {
             BackgroundLocationPointWriter.record(context, listOf(fix(52.02, 1_180L)), session)

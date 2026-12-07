@@ -1,0 +1,3 @@
+- Keep the existing GPS subscription when sync settings or profile changes leave the location request the same.
+- Reduce sensor wakeups and reuse system battery and network updates.
+- Suspend sync polling while offline or without a configured endpoint. Refresh logs and geofence data on demand.

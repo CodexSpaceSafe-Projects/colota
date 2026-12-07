@@ -27,7 +27,8 @@ class BatteryMonitor(
 ) {
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (deviceInfoHelper.isBatteryCritical()) onCritical()
+            if (!registered) return
+            if (deviceInfoHelper.updateBatteryObservation(intent, readFallback = true)) onCritical()
         }
     }
 
@@ -37,19 +38,22 @@ class BatteryMonitor(
      *  threshold stops right away. */
     fun start() {
         if (registered) return
-        ContextCompat.registerReceiver(
+        val sticky = ContextCompat.registerReceiver(
             context,
             receiver,
             IntentFilter(Intent.ACTION_BATTERY_CHANGED),
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
         registered = true
+        // Seed reporting before the asynchronous initial broadcast checks for a critical level.
+        deviceInfoHelper.updateBatteryObservation(sticky, readFallback = false)
         AppLogger.d(TAG, "Battery monitor registered")
     }
 
     fun stop() {
         if (!registered) return
         registered = false
+        deviceInfoHelper.clearBatteryObservation()
         try {
             context.unregisterReceiver(receiver)
         } catch (e: IllegalArgumentException) {

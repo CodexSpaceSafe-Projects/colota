@@ -2363,6 +2363,21 @@ class LocationForegroundServiceTest {
     }
 
     @Test
+    fun `sync-only profile change keeps the 30 second high accuracy location request`() {
+        setField("config", ServiceConfig(interval = 30_000L, minUpdateDistance = 5f))
+        every { profileManager.getNeededConditionTypes() } returns setOf(ProfileConstants.CONDITION_CHARGING)
+        invokeSetupLocationUpdates()
+        val existingCallback = getField<LocationUpdateCallback>("locationUpdateCallback")
+
+        invokeApplyProfileConfig(interval = 30_000L, distance = 5f, syncInterval = 900)
+
+        verify(exactly = 1) { locationProvider.requestLocationUpdates(30_000L, 5f, LocationAccuracy.HIGH, any(), any()) }
+        verify(exactly = 0) { locationProvider.removeLocationUpdates(any()) }
+        assertSame(existingCallback, getField<LocationUpdateCallback>("locationUpdateCallback"))
+        assertEquals(900, getField<ServiceConfig>("config").syncIntervalSeconds)
+    }
+
+    @Test
     fun `applyProfileConfig forces notification update`() {
         invokeApplyProfileConfig(interval = 2000L, distance = 5f, syncInterval = 30)
 
@@ -2445,7 +2460,6 @@ class LocationForegroundServiceTest {
         invokeSetupLocationUpdates()
 
         verify { locationProvider.requestLocationUpdates(5000L, 50f, any(), any(), any()) }
-        assertFalse(getField("lastRequestedBypassOsFilter"))
     }
 
     @Test
@@ -2476,7 +2490,6 @@ class LocationForegroundServiceTest {
         invokeSetupLocationUpdates()
 
         verify { locationProvider.requestLocationUpdates(5000L, 0f, any(), any(), any()) }
-        assertTrue(getField("lastRequestedBypassOsFilter"))
     }
 
     @Test
@@ -2517,9 +2530,9 @@ class LocationForegroundServiceTest {
             minUpdateDistance = 50f,
             filterInaccurateLocations = false
         ))
-        val existingCallback = mockk<LocationUpdateCallback>(relaxed = true)
-        setField("locationUpdateCallback", existingCallback)
-        setField("lastRequestedBypassOsFilter", false)
+        every { profileManager.getNeededConditionTypes() } returns setOf(ProfileConstants.CONDITION_CHARGING)
+        invokeSetupLocationUpdates()
+        val existingCallback = getField<LocationUpdateCallback>("locationUpdateCallback")
         every { profileManager.getNeededConditionTypes() } returns setOf(ProfileConstants.CONDITION_SPEED_ABOVE)
 
         invokeHandleRecheckProfiles()
@@ -2536,21 +2549,18 @@ class LocationForegroundServiceTest {
             minUpdateDistance = 50f,
             filterInaccurateLocations = false
         ))
-        val existingCallback = mockk<LocationUpdateCallback>(relaxed = true)
-        setField("locationUpdateCallback", existingCallback)
-        setField("lastRequestedBypassOsFilter", false)
         every { profileManager.getNeededConditionTypes() } returns setOf(ProfileConstants.CONDITION_CHARGING)
+        invokeSetupLocationUpdates()
 
         invokeHandleRecheckProfiles()
 
         verify(exactly = 0) { locationProvider.removeLocationUpdates(any()) }
-        verify(exactly = 0) { locationProvider.requestLocationUpdates(any(), any(), any(), any(), any()) }
+        verify(exactly = 1) { locationProvider.requestLocationUpdates(5000L, 50f, any(), any(), any()) }
     }
 
     @Test
     fun `handleRecheckProfiles does not restart when not tracking`() {
         setField("locationUpdateCallback", null)
-        setField("lastRequestedBypassOsFilter", false)
         every { profileManager.getNeededConditionTypes() } returns setOf(ProfileConstants.CONDITION_SPEED_ABOVE)
 
         invokeHandleRecheckProfiles()
@@ -4294,6 +4304,24 @@ class LocationForegroundServiceTest {
         assertEquals(android.app.Service.START_STICKY, result)
         verify(exactly = 1) { locationProvider.requestLocationUpdates(any(), any(), any(), any(), any()) }
         verify(exactly = 0) { locationProvider.removeLocationUpdates(any()) }
+    }
+
+    @Test
+    fun `a warm settings reload reuses the unchanged location request`() = runServiceTest {
+        makeCold()
+        every { profileManager.activeConfig() } returns null
+        val initialSettings = mapOf(SettingsKeys.TRACKING_ENABLED to "true", "interval" to "30000")
+        every { dbHelper.getAllSettings() } returns initialSettings
+        service.onStartCommand(null, 0, 1)
+        runCurrent()
+
+        every { dbHelper.getAllSettings() } returns initialSettings + ("syncInterval" to "900")
+        service.onStartCommand(intentFor(LocationForegroundService.ACTION_RESUME_TRACKING), 0, 2)
+        runCurrent()
+
+        verify(exactly = 1) { locationProvider.requestLocationUpdates(30_000L, any(), LocationAccuracy.HIGH, any(), any()) }
+        verify(exactly = 0) { locationProvider.removeLocationUpdates(any()) }
+        assertEquals(900, getField<ServiceConfig>("config").syncIntervalSeconds)
     }
 
     @Test
